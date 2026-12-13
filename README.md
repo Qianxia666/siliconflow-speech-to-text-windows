@@ -1,78 +1,84 @@
-# SiliconFlow 语音转文字（Windows 版）
+<p align="right"><a href="#简体中文">简体中文</a> | <a href="#english">English</a></p>
 
-把一段录音变成可编辑的文字，并可选地做**文本校准、智能摘要、学术笔记**。本项目把
-[Qianxia666/siliconflow-speech-to-text](https://github.com/Qianxia666/siliconflow-speech-to-text)
-的最新功能打包成了 Windows 上可以直接双击运行的 `exe`，不需要自己安装 Python。
+# 语音转文字 · Windows 单文件版
 
-- 想直接使用：看 [快速开始](#快速开始5-分钟上手)，下载 `exe` 即可。
-- 想自己改代码或重新打包：看 [从源码打包](#从源码打包进阶)。
+> 双击一个 exe 在本机启动语音转写服务：上传音频得到文字稿，可选做文本校准、智能摘要与结构化笔记。目标机器无需安装 Python。
 
-> 需要联网使用。程序会把音频发送到你自己配置的云端接口（默认是硅基流动 SiliconFlow），不会上传到其他任何地方。
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-3776AB.svg)](requirements.txt)
+![Platform: Windows](https://img.shields.io/badge/platform-Windows-0078D6.svg)
+[![CI](https://github.com/Qianxia666/siliconflow-speech-to-text-windows/actions/workflows/ci.yml/badge.svg)](https://github.com/Qianxia666/siliconflow-speech-to-text-windows/actions/workflows/ci.yml)
 
-## 这个仓库是什么
+<a id="简体中文"></a>
 
-本仓库是上游项目的 **Windows 打包版**，代码与上游保持一致，只额外做了 3 处适配，方便普通用户在 Windows 上使用：
+## 简体中文
 
-1. 启动时自动读取 **exe 同目录下的 `.env`**，不用再手动设置系统环境变量。
-2. 兼容 PyInstaller 打包后的资源路径（`templates` / `static` 已打包进 exe）。
-3. 启动后自动打开默认浏览器，访问 `http://127.0.0.1:5000`。
+### 项目简介
 
-## 功能一览
+本仓库把上游 [Qianxia666/siliconflow-speech-to-text](https://github.com/Qianxia666/siliconflow-speech-to-text) 的单文件 Flask 应用打包成 Windows 可执行程序：`app.py` 通过 PyInstaller `--onefile` 打成 `SiliconflowSTT.exe`，`templates/` 与 `static/` 用 `--add-data` 一并内嵌。运行时由 waitress 在本地监听，1.5 秒后自动打开默认浏览器访问 `http://127.0.0.1:5000`；音频与文本只发送到你在 `.env` 里配置的 OpenAI 兼容接口，不经过任何第三方中转。
 
-- **语音转录**：上传音频，调用兼容 OpenAI 的转录接口，返回文字稿。
-- **文本校准**：去掉口语停顿、重复和语气词，修正错别字与多音字。
-- **智能摘要**：长文本自动分段、并发提炼，再整合成连贯摘要。
-- **学术笔记**：按“草稿 → 自查 → 优化”三阶段生成结构化笔记。
-- **长文本支持**：自动分块、上下文衔接、失败重试，避免超出模型长度限制。
-- **专用模型**：转录、校准、摘要、笔记可分别指定不同模型。
-- **OpenAI 兼容 API**：提供 `s2t-calibrated`、`s2t-summarized` 两个模型，可接入第三方客户端。
-- **轻量网页界面**：启动后用浏览器操作，无需安装额外软件。
+与 Linux 版的差异只在交付方式：
 
-## 快速开始（5 分钟上手）
+| 维度 | Windows 单文件版（本仓库） | 上游 Linux 版 |
+| --- | --- | --- |
+| 交付物 | `SiliconflowSTT.exe`（PyInstaller onefile） | Python 源码 |
+| 运行前提 | 双击即可，无需 Python | 需 Python 3.9+ 与依赖 |
+| 配置位置 | 与 exe 同目录的 `.env` | 工作目录 `.env` 或环境变量 |
+| 构建方式 | `build_windows.bat` 调用 PyInstaller | 无 exe 构建步骤 |
 
-整个流程只有 4 步：**拿 API Key → 下载 exe → 写一个 `.env` → 双击运行**。
+### 核心特性
 
-### 第 1 步：准备一个 API Key（必做）
+- **双击即用** — 单个 `SiliconflowSTT.exe` 内含模板与静态资源，目标机不需要 Python、pip 或虚拟环境。
+- **本地 Web UI** — waitress 启动后自动打开 `http://127.0.0.1:5000`，支持点选或拖拽音频、原文/摘要/笔记三视图切换、一键复制、随时取消进行中的请求。
+- **可配置的转录上游** — 用 `S2T_API_URL`、`S2T_API_KEY`、`S2T_MODEL` 指向任意 OpenAI 兼容的转录端点，默认硅基流动与 `FunAudioLLM/SenseVoiceSmall`。
+- **文本校准** — 用对话模型消除停顿、重复、语气词与同音错字；校准失败时自动回退到原始转写并附提示。
+- **智能摘要** — Map/Reduce 两段式：按 `CHUNK_TARGET_SIZE` 分块并发提要点，再归并成连贯摘要。
+- **结构化笔记** — 按「草稿 → 自查 → 优化」的提示词链生成笔记，长文本同样分块后归并。
+- **长文本与失败重试** — 超过 `CHUNK_PROCESSING_THRESHOLD` 字符才启用分块；上游返回 408、425、429、500、502、503、504 时按线性退避重试，用尽后返回明确错误。
+- **OpenAI 兼容对外接口** — 暴露 `s2t-calibrated`、`s2t-summarized` 两个虚拟模型，供第三方客户端直接调用，Bearer Token 鉴权。
+- **默认只监听本机** — `HOST` 默认 `127.0.0.1`；`/api/*` 另有限流、跨站 Origin 拦截与安全响应头。
 
-语音转录必须有一个 API Key。默认使用硅基流动（SiliconFlow），它提供免费额度，注册即可。
+### 工作原理
 
-1. 打开 [硅基流动控制台](https://cloud.siliconflow.cn/)，注册并登录。
-2. 在左侧菜单或账号设置中找到 **API 密钥**。
-3. 点击 **新建 API 密钥**，名称随意（例如 `speech-to-text`）。
-4. 创建后**立刻复制**密钥（通常以 `sk-` 开头），稍后要填进配置文件。
-5. 如果提示余额不足，按控制台提示充值即可。
+```mermaid
+flowchart LR
+    A["双击 SiliconflowSTT.exe"] --> B["读取 exe 同目录 .env<br/>已存在的环境变量优先"]
+    B --> C["waitress 监听 HOST:PORT"]
+    C --> D["浏览器打开 Web UI<br/>http://127.0.0.1:5000"]
+    D --> E["选择或拖入音频"]
+    E --> F["POST /api/transcribe"]
+    F --> G["请求 S2T_API_URL"]
+    G --> H["上游 STT 返回文本"]
+    H --> I{"OPT_API_KEY 已配置?"}
+    I -->|是| J["校准 / 摘要 / 笔记"]
+    I -->|否| K["仅返回转写文本"]
+    J --> L["结果渲染到页面"]
+    K --> L
+```
 
-> API Key 相当于账号密码，不要发给别人，也不要提交到 GitHub。
+第三方客户端走另一条入口：`POST /v1/audio/transcriptions`（Bearer 鉴权）同样进入上游转录，按 `model` 决定是否继续校准或摘要。
 
-可选：如果还需要“文本校准 / 摘要 / 学术笔记”，需要再准备一个**对话模型**的 Key。
-可以直接复用上面这个硅基流动账号，见 [启用可选功能](#启用可选功能校准--摘要--学术笔记)。
+### 快速开始
 
-### 第 2 步：下载 exe
+#### 直接使用 exe
 
-1. 打开本仓库页面：<https://github.com/Qianxia666/siliconflow-speech-to-text-windows>
-2. 点进 `dist` 文件夹，点击 `SiliconflowSTT.exe`，再点右上角的 **Download raw file**（下载原始文件）。
-3. 建议新建一个单独的文件夹（例如 `D:\SiliconflowSTT`），把 exe 放进去。
-
-> 浏览器可能提示“此文件不常见”。这是 PyInstaller 打包程序常见的误报，选择保留即可。
-> 如果 Windows 弹出“Windows 已保护你的电脑”，点 **更多信息 → 仍要运行**。
-
-### 第 3 步：创建配置文件 `.env`
-
-程序启动时会读取 **exe 同目录**下名为 `.env` 的文件。
-
-1. 把仓库里的 [.env.example](.env.example) 复制到 exe 所在文件夹。
-2. 将它重命名为 `.env`（注意开头有个点，不是 `env.txt`）。
-3. 用记事本打开，至少填写下面 3 行：
+1. 到 [Releases](https://github.com/Qianxia666/siliconflow-speech-to-text-windows/releases) 下载 `SiliconflowSTT.exe`。仓库不跟踪构建产物（`dist/`、`*.exe` 已在 `.gitignore` 中忽略），若 Releases 暂无可用的 Windows 版本，请按下一节自行构建。
+2. 新建一个专用目录，把 exe 与 `.env` 放在同一层。
+3. 复制 [.env.example](.env.example) 为 `.env`，至少填写三项：
 
    ```ini
    S2T_API_URL=https://api.siliconflow.cn/v1/audio/transcriptions
-   S2T_API_KEY=sk-粘贴你的密钥
+   S2T_API_KEY=sk-你的密钥
    S2T_MODEL=FunAudioLLM/SenseVoiceSmall
    ```
 
-4. 保存。若使用记事本，请确认编码为 **UTF-8**（Windows 10/11 默认即是）。
+4. 双击 exe，或从 PowerShell 启动：
 
-最终目录结构应该像这样：
+   ```powershell
+   Start-Process .\SiliconflowSTT.exe
+   ```
+
+启动后会弹出一个控制台窗口，打印配置检查与监听地址，**不要关闭**；浏览器随后自动打开 `http://127.0.0.1:5000`。目标目录形如：
 
 ```text
 D:\SiliconflowSTT\
@@ -80,154 +86,20 @@ D:\SiliconflowSTT\
 └─ .env
 ```
 
-### 第 4 步：双击运行
+> exe 只读取自己所在目录的 `.env`，不会去别处查找；`.env` 也不会被打进 exe。
+> 未签名程序首次运行可能触发 SmartScreen，选择「更多信息 → 仍要运行」。
 
-1. 双击 `SiliconflowSTT.exe`。
-2. 会弹出一个黑色命令行窗口，显示配置检查和启动日志，**这个窗口不要关**。
-3. 稍等片刻，默认浏览器会自动打开 `http://127.0.0.1:5000`。
-4. 如果浏览器没有自动打开，手动在地址栏输入 `http://127.0.0.1:5000` 即可。
-5. 页面顶部会显示各项功能是否“可用 / 未配置”，确认“语音转录”为可用后，上传音频开始使用。
+#### 从源码构建 exe
 
-> 首次启动若 Windows 防火墙询问是否允许网络访问，允许“专用网络”即可。
-
-### 第 5 步：停止与修改配置
-
-- **停止**：直接关闭那个黑色命令行窗口。
-- **修改配置**：编辑 `.env` 后，关闭窗口再重新双击 exe 即可生效（正在运行的进程不会自动读取新配置）。
-
-## 启用可选功能（校准 / 摘要 / 学术笔记）
-
-只配置 `S2T_API_KEY` 时，只能使用「语音转录」。要解锁其余功能，在 `.env` 中追加对话模型配置：
-
-```ini
-OPT_API_URL=https://api.siliconflow.cn/v1/chat/completions
-OPT_API_KEY=sk-你的密钥
-OPT_MODEL=Qwen/Qwen2.5-7B-Instruct
-```
-
-- 硅基流动的 `OPT_API_URL` 用上面的地址；如使用 OpenAI，则为 `https://api.openai.com/v1/chat/completions`。
-- `OPT_MODEL` 填控制台里可用的对话模型 ID（以控制台为准）。
-- 想给不同功能用不同模型，可再分别设置 `CALIBRATION_MODEL`、`SUMMARY_MODEL`、`NOTES_MODEL`，不设置则默认使用 `OPT_MODEL`。
-
-## 配置项说明
-
-所有配置都写在 exe 同目录的 `.env` 中，格式为 `KEY=VALUE`，一行一项，`#` 开头为注释。
-
-| 变量 | 必填 | 默认值 | 说明 |
-| --- | --- | --- | --- |
-| `S2T_API_URL` | 是 | `https://api.siliconflow.cn/v1/audio/transcriptions` | 语音转录接口地址 |
-| `S2T_API_KEY` | 是 | 空 | 语音转录密钥 |
-| `S2T_MODEL` | 是 | `FunAudioLLM/SenseVoiceSmall` | 转录模型 |
-| `OPT_API_URL` | 否 | `https://api.openai.com/v1/chat/completions` | 文本处理（对话）接口地址 |
-| `OPT_API_KEY` | 否 | 空 | 文本处理密钥，不填则禁用校准/摘要/笔记 |
-| `OPT_MODEL` | 否 | 空 | 默认文本处理模型 |
-| `CALIBRATION_MODEL` | 否 | 同 `OPT_MODEL` | 校准专用模型 |
-| `SUMMARY_MODEL` | 否 | 同 `OPT_MODEL` | 摘要专用模型 |
-| `NOTES_MODEL` | 否 | 同 `OPT_MODEL` | 笔记专用模型 |
-| `API_ACCESS_TOKEN` | 否 | 空 | 开启 `/v1/*` OpenAI 兼容接口时需要，用于 Bearer 鉴权；留空则 `/v1/*` 一律返回 `503`。**对 `/api/*` 无效**（见 [安全与隐私](#安全与隐私)） |
-| `HOST` | 否 | `127.0.0.1` | 监听地址。**默认只绑回环**，仅本机可访问；确需对外服务才改为 `0.0.0.0`，并置于反向代理之后（见 [默认监听地址](#默认监听地址)） |
-| `ALLOWED_ORIGIN_HOSTS` | 否 | 空 | 额外允许调用 `/api/*` 的浏览器来源主机名（逗号分隔）。通过域名访问页面时必须配置；回环与 IP 直连默认放行 |
-| `PORT` | 否 | `5000` | 本地服务端口，被占用时可改成 `8080` 等 |
-| `RATE_LIMIT_PER_MINUTE` | 否 | `60` | `/api/*` 每分钟固定窗口限流上限，超限返回 `429` + `Retry-After`；`0` 表示关闭限流。**仅作用于 `/api/*`**，不影响 `/v1/*` |
-| `TRUST_PROXY` | 否 | 空（关闭） | 是否信任反向代理写回的 `X-Forwarded-For`。默认不信任，限流按 **TCP 对端地址**计数。**仅当本服务置于你自己可控的反向代理（Nginx / Caddy 等）之后，且回源端口不可被客户端直连时**才设为 `1`（或 `true` / `yes`）；否则客户端可伪造该头绕过限流 |
-| `MAX_UPLOAD_MB` | 否 | `100` | 单个音频上传大小上限（MB） |
-| `MAX_TEXT_CHARS` | 否 | `250000` | 单次处理的文本字符上限 |
-| `API_TIMEOUT_SECONDS` | 否 | `300` | 单次上游请求超时（秒） |
-| `RETRY_ATTEMPTS` | 否 | `3` | 上游请求失败重试次数 |
-| `RETRY_BACKOFF_SECONDS` | 否 | `2` | 重试退避基数（秒） |
-| `CHUNK_TARGET_SIZE` | 否 | `5000` | 长文本分块目标大小（字符） |
-| `CHUNK_PROCESSING_THRESHOLD` | 否 | `5500` | 超过该字符数才启用分块 |
-| `MAX_CONCURRENT_WORKERS` | 否 | `3` | 分块处理最大并发数 |
-| `S2T_NO_BROWSER` | 否 | 空 | 设为 `1` 时不自动打开浏览器 |
-
-> 上表的默认值是 `app.py` 里的真实默认值，越界会被夹到合法区间（例如 `RATE_LIMIT_PER_MINUTE` 限制在 `0`–`100000`）。
-> 示例文件 [.env.example](.env.example) 已收录本表全部运行时可调项，含 `HOST`、`PORT`、`RATE_LIMIT_PER_MINUTE`、`TRUST_PROXY`：
-> 把需要的那几行照抄到自己的 `.env` 并按需改值即可生效（改完需重启 exe）。
-
-## HTTP 接口
-
-除网页界面外，程序还暴露以下端点（默认 `http://127.0.0.1:5000`）：
-
-| 方法 | 路径 | 鉴权 | 说明 |
-| --- | --- | --- | --- |
-| `GET` | `/` | 无 | 内置网页界面 |
-| `GET` | `/healthz` | 无 | 健康检查，返回服务状态 |
-| `GET` | `/v1/models` | Bearer `API_ACCESS_TOKEN` | OpenAI 兼容的模型列表，含 `s2t-calibrated`、`s2t-summarized` |
-| `POST` | `/v1/audio/transcriptions` | Bearer `API_ACCESS_TOKEN` | OpenAI 兼容的转录接口 |
-| `POST` | `/api/transcribe` | **无** | 网页界面用：上传音频转写 |
-| `POST` | `/api/recalibrate` | **无** | 网页界面用：文本校准 |
-| `POST` | `/api/summarize` | **无** | 网页界面用：智能摘要 |
-| `POST` | `/api/generatenote` | **无** | 网页界面用：学术笔记 |
-
-> `/v1/*` 未设置 `API_ACCESS_TOKEN` 时返回 `503`（默认关闭）；`/api/*` **没有任何鉴权**，只应在本机或可信内网使用，详见 [安全与隐私](#安全与隐私)。
-
-## 常见问题（FAQ）
-
-**双击后浏览器没有自动打开？**
-手动访问 `http://127.0.0.1:5000`。也可以右键 exe →「以管理员身份运行」再试。
-
-**页面显示“未配置”或音频无法转录？**
-依次检查：`.env` 是否和 exe 在同一目录；文件名是否为 `.env`（不是 `.env.txt`）；`S2T_API_KEY` 是否已填写并保存；改完后是否重新启动了 exe。
-
-**提示 401 / Token is invalid？**
-密钥错误、失效或账户余额不足。重新复制密钥并确认控制台余额。
-
-**端口 5000 被占用怎么办？**
-在 `.env` 中加 `PORT=8080`，重新启动后访问 `http://127.0.0.1:8080`。
-
-**杀毒软件报毒 / Windows 拦截？**
-未签名的 PyInstaller 程序容易被误报。可加入信任；或按下方步骤从源码自行打包。
-
-**能离线使用吗？**
-不能。转录和文本处理都调用云端 API，必须联网。
-
-**支持哪些音频格式？**
-常见格式（如 mp3、wav、m4a 等）通常都可，建议先用小文件测试。超过 `MAX_UPLOAD_MB` 会被拒绝。
-
-**公司网络有代理 / 连不上接口？**
-请为系统或当前进程配置代理；若接口地址填错也会失败，检查 `S2T_API_URL`。
-
-**修改了 `.env` 但没有生效？**
-运行中的进程不会自动重载配置。关闭命令行窗口后重新双击 exe。
-
-## 从源码打包（进阶）
-
-若你想修改代码，或公司环境不允许运行下载的 exe，可以在 Windows 上自行打包。
-
-### 1. 安装 Python
-
-1. 打开 [Python 官方下载页](https://www.python.org/downloads/windows/)，下载 Windows 安装包。
-2. 运行安装包，务必勾选 **Add python.exe to PATH**，然后点 **Install Now**。
-3. 重新打开 PowerShell，验证：
-
-   ```powershell
-   python --version
-   ```
-
-   显示 `Python 3.9` 以上版本即可。
-
-### 2. 获取代码
-
-任选一种：
+需要 Python 3.9+，安装时勾选 **Add python.exe to PATH**。
 
 ```powershell
 git clone https://github.com/Qianxia666/siliconflow-speech-to-text-windows.git
 cd siliconflow-speech-to-text-windows
-```
-
-或直接在仓库页面点 **Code → Download ZIP**，解压后进入该目录。
-
-### 3. 一键打包
-
-双击仓库中的 `build_windows.bat`，或在 PowerShell 中执行：
-
-```powershell
 .\build_windows.bat
 ```
 
-脚本会自动安装依赖并调用 PyInstaller 打包，完成后产物在 `dist\SiliconflowSTT.exe`。
-
-### 4. 手动打包（等价命令）
+`build_windows.bat` 依次做三件事：检查 Python、安装 `requirements.txt` 与 `pyinstaller`、调用 PyInstaller。等价的手动命令是：
 
 ```powershell
 python -m pip install --upgrade pip
@@ -236,141 +108,537 @@ python -m PyInstaller --noconfirm --clean --onefile --console --name Siliconflow
   --add-data "templates;templates" --add-data "static;static" app.py
 ```
 
-> `--add-data` 的 `;` 分隔符仅适用于 Windows；在 macOS / Linux 上应使用 `:`。
+产物为 `dist\SiliconflowSTT.exe`。`--add-data` 中的 `;` 是 Windows 分隔符，macOS / Linux 上要换成 `:`；`--console` 保留控制台窗口，便于查看启动日志。
 
-## 开发者指南
+#### 局域网访问
 
-想跑测试、改代码、提 PR，按下面走。完整流程（含代码风格硬约束与 PR 要求）见 [CONTRIBUTING.md](CONTRIBUTING.md)。
+默认 `HOST=127.0.0.1`，仅本机可访问。需要从手机或另一台电脑使用时，在 `.env` 中显式修改并重启 exe：
 
-### 1. 创建虚拟环境并安装开发依赖
-
-需要 Python 3.9+。
-
-Windows（`py -3` 指向已安装的 Python 3）：
-
-```bat
-py -3 -m venv .venv
-.venv\Scripts\pip install -r requirements-dev.txt
+```ini
+HOST=0.0.0.0
+PORT=5000
 ```
 
-Linux / macOS：
+用 `ipconfig` 查看本机 IPv4 地址，然后在其他设备访问 `http://192.168.x.x:5000`。
 
-```bash
-python3 -m venv .venv
-.venv/bin/pip install -r requirements-dev.txt
-```
+- 用 IP 直连：`HOST` 为通配地址时，跨站守卫放行 IP 字面量来源，无需额外配置。
+- 用域名访问（例如反向代理后的 `stt.example.com`）：必须把域名写入 `ALLOWED_ORIGIN_HOSTS=stt.example.com`，否则 `POST /api/*` 返回 `403`。
+- `HOST` 设为具体网卡 IP 时，自动打开的 `127.0.0.1` 不可用，请直接访问该 IP。
+- 监听所有网卡时启动横幅会额外告警。`/api/*` 没有鉴权，任何能连上端口的人都能消耗你的上游额度，因此对外提供服务时应放在反向代理之后并设置 `API_ACCESS_TOKEN`，详见[安全设计](#安全设计)。
 
-`requirements-dev.txt` 已通过 `-r requirements.txt` 带上运行时依赖，**不要**再单独安装一遍 `requirements.txt`。
+### 配置项
 
-### 2. 提交前自查（四条，必须全绿）
+`.env` 必须与 exe 同目录，格式为 `KEY=VALUE` 一行一项，`#` 开头为注释；行首的 `export ` 与包裹值的单/双引号会被去掉。文件须为 UTF-8（允许 BOM）；若用记事本另存为 ANSI（GBK），通常会解码失败，程序会打印告警并忽略整个文件。已存在的同名环境变量优先于 `.env` 中的值。
 
-```bash
-.venv/bin/python -m pytest -q
-.venv/bin/ruff check . --exclude .venv
-.venv/bin/python -m compileall -q app.py
-.venv/bin/python -m pip_audit -r requirements.txt
-```
-
-Windows 把 `.venv/bin/python` 换成 `.venv\Scripts\python`、`.venv/bin/ruff` 换成 `.venv\Scripts\ruff`。
-
-当前基线（本仓库快照，2026-12-12）：
-
-| 检查项 | 命令 | 结果 |
+| 变量 | 默认值 | 说明 |
 | --- | --- | --- |
-| 测试 | `pytest -q` | `186 passed`（`tests/` 共 11 个文件：`conftest.py` + 10 个测试模块） |
-| 静态检查 | `ruff check . --exclude .venv` | 全部通过 |
-| 语法编译 | `python -m compileall -q app.py` | 通过（无输出） |
-| 依赖审计 | `pip_audit -r requirements.txt` | 需联网查询漏洞库，**以你本地实际输出为准** |
+| `S2T_API_URL` | `https://api.siliconflow.cn/v1/audio/transcriptions` | 语音转写接口，必须是 http/https URL |
+| `S2T_API_KEY` | 空 | 语音转写密钥；为空时页面显示「未配置」 |
+| `S2T_MODEL` | `FunAudioLLM/SenseVoiceSmall` | 随请求发给上游的模型名 |
+| `OPT_API_URL` | `https://api.openai.com/v1/chat/completions` | 对话接口；换用硅基流动时须显式改地址 |
+| `OPT_API_KEY` | 空 | 文本处理密钥；为空则校准、摘要、笔记全部不可用 |
+| `OPT_MODEL` | 空 | 默认对话模型 |
+| `CALIBRATION_MODEL` | 同 `OPT_MODEL` | 校准专用模型 |
+| `SUMMARY_MODEL` | 同 `OPT_MODEL` | 摘要专用模型 |
+| `NOTES_MODEL` | 同 `OPT_MODEL` | 笔记专用模型 |
+| `API_ACCESS_TOKEN` | 空 | `/v1/*` 的 Bearer Token；留空时 `/v1/*` 一律 `503`；对 `/api/*` 无效 |
+| `HOST` | `127.0.0.1` | 监听地址；只有 `0.0.0.0` 等通配值才监听所有网卡 |
+| `PORT` | `5000` | 监听端口，允许 1–65535 |
+| `ALLOWED_ORIGIN_HOSTS` | 空 | 允许跨站调用 `/api/*` 的主机名，逗号分隔；只写主机名，不带 scheme 与端口 |
+| `RATE_LIMIT_PER_MINUTE` | `60` | `/api/*` 每客户端每分钟固定窗口上限；`0` 关闭；不影响 `/v1/*` |
+| `TRUST_PROXY` | 空（关闭） | 取 `X-Forwarded-For` 最右一跳作为限流键；仅在自己可控的反向代理之后开启 |
+| `MAX_UPLOAD_MB` | `100` | 单个音频上传上限（MB），请求体上限另加 1 MB 的 multipart 余量 |
+| `MAX_TEXT_CHARS` | `250000` | 单次处理的文本字符上限 |
+| `API_TIMEOUT_SECONDS` | `300` | 单次上游请求超时，允许 5–1800 秒 |
+| `RETRY_ATTEMPTS` | `3` | 单次上游调用的尝试次数，允许 1–10 |
+| `RETRY_BACKOFF_SECONDS` | `2` | 线性退避基数：第 n 次失败后等待 `基数 × n` 秒，允许 1–60 |
+| `CHUNK_TARGET_SIZE` | `5000` | 长文本分块大小，允许 500–50000 字符 |
+| `CHUNK_PROCESSING_THRESHOLD` | `5500` | 超过该字符数才启用分块，且不小于 `CHUNK_TARGET_SIZE` |
+| `MAX_CONCURRENT_WORKERS` | `3` | 分块并发数，允许 1–16 |
+| `S2T_NO_BROWSER` | 空 | 设为 `1` 时启动不自动打开浏览器 |
 
-### 3. 本地运行
+超出范围的整数会回退到默认值并在控制台打印告警，坏配置不会让服务起不来。[.env.example](.env.example) 收录了核心项（`HOST`、`ALLOWED_ORIGIN_HOSTS` 以注释形式给出）；`RATE_LIMIT_PER_MINUTE`、`TRUST_PROXY`、`S2T_NO_BROWSER` 需自行添加。
 
-```bash
-.venv/bin/python app.py                                   # 自动打开 http://127.0.0.1:5000
-HOST=127.0.0.1 S2T_NO_BROWSER=1 .venv/bin/python app.py    # 仅本机监听、不自动开浏览器
+启用文本处理时，硅基流动的配置示例：
+
+```ini
+OPT_API_URL=https://api.siliconflow.cn/v1/chat/completions
+OPT_API_KEY=sk-你的密钥
+OPT_MODEL=<控制台可用的对话模型 ID>
 ```
 
-### 4. 改动时必须遵守的约束
+PowerShell 中可以临时覆盖（不写入 `.env`）：
 
-- 项目刻意保持**单文件** `app.py`：新增路由必须带错误处理、显式映射 4xx / 5xx 状态码，并在 `tests/` 补正常路径 + 至少一个错误路径。
-- **新增环境变量必须三处同步**：`app.py` 默认值、`.env.example`、本 README 的「配置项说明」表。
-- 前端改动需覆盖 loading / empty / error 三态，保持键盘可达与可见焦点；服务端文本一律 `textContent` 渲染。
-- 依赖必须写「下界 + 上界」，新增依赖后重跑 `pip_audit`。
+```powershell
+$env:S2T_NO_BROWSER = "1"   # 本次运行不自动开浏览器
+$env:PORT = "8080"
+.\SiliconflowSTT.exe
+```
 
-## 目录结构
+### 使用指南
+
+#### Web UI
+
+1. 点选或拖入音频；界面提示 MP3、WAV、M4A、FLAC，实际可接受的格式由上游接口决定。
+2. 点「开始转录」：先转写，再在 OPT 配置完整时自动校准；校准失败会回退到原始转写并提示原因。
+3. 「生成摘要」「生成笔记」基于当前文本继续处理，结果在原文 / 摘要 / 笔记三个标签页间切换。
+4. 「复制」复制当前视图文本；处理中可点「取消」中断请求。
+5. 左侧「处理能力」面板列出四项功能是否可用，与 `/healthz` 的判定一致。
+
+关闭控制台窗口即停止服务；运行中修改 `.env` 不会热加载，需重启进程。
+
+#### HTTP 路由
+
+| 方法 | 路径 | 鉴权 | 说明 |
+| --- | --- | --- | --- |
+| `GET` | `/` | 无 | 内置 Web UI |
+| `GET` | `/healthz` | 无 | 健康检查，含四项功能的配置状态 |
+| `GET` | `/static/*` | 无 | 静态资源；`/style.css`、`/script.js`、`/favicon.svg` 为兼容旧链接的别名 |
+| `GET` | `/v1/models` | Bearer | 返回 `s2t-calibrated`、`s2t-summarized` |
+| `POST` | `/v1/audio/transcriptions` | Bearer | OpenAI 兼容转录，字段 `file`、`model`、`response_format` |
+| `POST` | `/api/transcribe` | 无 | Web UI 用：表单字段 `audio_file`，返回转写 + 校准结果 |
+| `POST` | `/api/recalibrate` | 无 | Web UI 用：JSON 字段 `raw_transcription` |
+| `POST` | `/api/summarize` | 无 | Web UI 用：JSON 字段 `text_to_summarize` |
+| `POST` | `/api/generatenote` | 无 | Web UI 用：JSON 字段 `text_to_process` |
+
+#### OpenAI 兼容接口
+
+`API_ACCESS_TOKEN` 留空时 `/v1/*` 一律返回 `503`；设置后必须携带 `Authorization: Bearer <token>`，缺失或错误返回 `401`。PowerShell 示例：
+
+```powershell
+$env:API_ACCESS_TOKEN = "your-local-token"   # 与服务端 .env 中的值一致
+
+curl.exe http://127.0.0.1:5000/v1/models `
+  -H "Authorization: Bearer $env:API_ACCESS_TOKEN"
+
+curl.exe http://127.0.0.1:5000/v1/audio/transcriptions `
+  -H "Authorization: Bearer $env:API_ACCESS_TOKEN" `
+  -F "file=@D:\audio\meeting.m4a" `
+  -F "model=s2t-calibrated" `
+  -F "response_format=json"
+```
+
+- `s2t-calibrated`：转写 + 校准；校准失败时返回原始文本，并附 `x_warning` 说明原因。
+- `s2t-summarized`：转写 + 校准 + 摘要；摘要失败时回退到当前最佳文本，同样附 `x_warning`。
+- `response_format` 支持 `json`、`text`、`verbose_json`；`text` 返回纯文本，`verbose_json` 与 `json` 的响应结构相同。
+- 请求中的 `model` 只能是这两个虚拟模型名，真实上游模型由服务端 `.env` 决定。
+
+#### Token 鉴权
+
+`API_ACCESS_TOKEN` 只保护 `/v1/*`：未设置时整个前缀返回 `503`，设置后每个请求都必须带 `Authorization: Bearer <token>`。Token 就是 `.env` 里的单个字符串，没有用户体系、多 Token 或过期时间；`/api/*` 不做 Token 校验，只应在可信网络中使用。比对实现见[安全设计](#安全设计)。
+
+### 安全设计
+
+以下机制均在代码中实现，未实现的能力不在此列出：
+
+- **默认回环监听** — `HOST` 默认 `127.0.0.1`，本机之外无法连接，这是 `/api/*` 无鉴权前提下最重要的默认值。
+- **两套接口、两种信任模型** — `/v1/*` 依赖 `API_ACCESS_TOKEN`；`/api/*` 只服务内置页面，不做 Token 鉴权，靠来源校验与限流限制滥用。
+- **常量时间比较** — `/v1/*` 的 Bearer Token 使用 `hmac.compare_digest` 比对，避免逐字节比较泄露前缀信息。
+- **跨站 Origin 拦截** — `POST /api/*` 会校验 `Origin` 主机：回环地址、`HOST` 指定的主机、`ALLOWED_ORIGIN_HOSTS` 中的主机放行；`Origin: null` 视为跨站；缺少 `Origin` 的请求（如 `curl`）放行。通配监听时只放行 IP 字面量来源，域名来源仍需显式登记，以阻挡 DNS rebinding。
+- **固定窗口限流** — `/api/*` 默认每客户端每分钟 60 次，超限返回 `429` 与 `Retry-After`，前端据此进入冷却倒计时；限流键默认取 TCP 对端地址，不信任 `X-Forwarded-For`（`TRUST_PROXY` 关闭），计数器 key 表另有 10000 条上限防止内存被撑爆。
+- **上传与文本上限** — 请求体上限为 `MAX_UPLOAD_MB` 加 1 MB multipart 余量，超限返回 `413`；文本超过 `MAX_TEXT_CHARS` 同样拒绝，避免大请求打满内存。
+- **错误详情脱敏** — 回传给客户端的上游错误最多保留 200 字符，且会替换已配置的 `S2T_API_KEY`、`OPT_API_KEY`、`API_ACCESS_TOKEN` 以及 `sk-` 形态的 token。
+- **安全响应头与渲染** — 所有响应附加 `X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`、`Referrer-Policy: no-referrer`；CSP 将脚本、连接、字体、表单限制为同源，`img-src` 额外允许 `data:`，`style-src` 允许内联样式。前端插入服务端文本一律用 `textContent`。
+- **密钥不落仓库** — `.env` 已被 `.gitignore` 忽略，密钥只保存在本机。
+
+需要强调：限流与 Origin 拦截都不等于鉴权，挡不住非浏览器客户端。不要把端口直接映射到公网。
+
+### 项目结构
+
+<details>
+<summary>展开目录树</summary>
 
 ```text
-app.py                 # 应用代码（Flask 单文件，含 Windows 打包适配）
-templates/             # 网页模板
-static/                # 前端资源（样式、脚本、图标）
-tests/                 # 测试套件（11 个文件，186 个用例）
-requirements.txt       # 运行依赖（下界 + 上界约束）
-requirements-dev.txt   # 开发 / 测试 / 审计依赖（不打包进 exe）
-.env.example           # 配置模板（复制为 .env 后填写）
-build_windows.bat      # Windows 一键打包脚本
-dist/                  # 已编译的 exe（已在 .gitignore 中忽略）
-.github/               # CI、Issue / PR 模板、Dependabot
-README.md              # 本文件
-CONTRIBUTING.md        # 贡献指南
-SECURITY.md            # 安全策略
-CHANGELOG.md           # 变更记录
-LICENSE                # MIT 许可证
+app.py                    单文件 Flask 应用：配置解析、鉴权、路由、文本流水线、启动入口
+build_windows.bat         一键打包脚本（检查 Python → 装依赖 → 调 PyInstaller）
+templates/index.html      Web UI 模板（含下发给前端的 app_config）
+static/style.css          样式
+static/script.js          前端逻辑（上传、取消、视图切换、复制、429 冷却）
+static/favicon.svg        图标
+tests/conftest.py         pytest 公共夹具
+tests/test_*.py           10 个测试模块（鉴权、分块、配置、前端契约、健康检查、JS 契约守卫、限流、启动横幅、文本流水线、转写）
+tests/js/                 Node 契约测试（cooldown_state、script_contract）与基准脚本
+requirements.txt          运行时依赖（带上下界）
+requirements-dev.txt      pytest / ruff / pip-audit 等（含 -r requirements.txt）
+.env.example              配置模板，复制为 .env 后填写
+.github/workflows/ci.yml  CI：ruff、pytest + Node 契约、pip-audit
+CHANGELOG.md              变更记录（Keep a Changelog + SemVer）
+CONTRIBUTING.md           开发流程与提交前自查
+SECURITY.md               漏洞报告渠道与威胁模型
+CODE_OF_CONDUCT.md        行为准则
+LICENSE                   MIT
 ```
 
-## 安全与隐私
+</details>
 
-### 权限模型（先看这一节）
+构建产物 `build/`、`dist/`、`*.spec` 与 `.venv/` 均被 `.gitignore` 忽略，不属于仓库内容。
 
-- `/v1/*`（OpenAI 兼容接口）：需要 `Authorization: Bearer <API_ACCESS_TOKEN>`。**未设置该变量时 `/v1/*` 一律返回 `503`**，即“默认关闭”。
-- `/api/*`（网页界面调用的 `/api/transcribe`、`/api/recalibrate`、`/api/summarize`、`/api/generatenote`）：**没有任何鉴权**，也没有 Cookie / 会话校验。
-  也就是说，**谁能连上这个端口，谁就能调用它们**，从而消耗你配置的上游 API 配额（= 你的钱）并读回该次调用的文本。
+### 常见问题
 
-### 默认监听地址
+**1. `POST /api/*` 返回 403「跨站请求已被拒绝」**
 
-- 服务**默认只监听 `127.0.0.1`（回环）**，只有本机能访问，局域网与公网都连不上。这个默认值配合下面的 `/api/*` 无鉴权事实，把「谁能连上端口谁就能花你的钱」的暴露面降到最小。
-- 确需从手机／其他机器访问：把 `.env` 里的 `HOST` 改为 `0.0.0.0`（或某个具体网卡地址）并重启。直接用 IP 访问会被 `/api/*` 的跨站守卫放行；若通过**域名**访问，还需把域名写入 `ALLOWED_ORIGIN_HOSTS`（逗号分隔），否则 `POST /api/*` 会返回 403。此时启动横幅会额外打印 `提示: 当前监听所有网卡，局域网内其他机器可访问页面`，请务必同时：
-  1. 把服务放在**反向代理（Nginx / Caddy 等）之后**，由代理做 TLS 与访问控制；
-  2. 设置 `API_ACCESS_TOKEN` 保护 `/v1/*`；
-  3. 代理回源端口不可被客户端直连，必要时再开 `TRUST_PROXY`（见上表）。
-- 只想本机使用：保持默认 `HOST=127.0.0.1` 即可，无需任何额外配置。
+页面是通过域名访问的，或从 `file://` 打开。把访问用的域名写入 `ALLOWED_ORIGIN_HOSTS`（逗号分隔，只写主机名），重启 exe。用 IP 直连不需要配置。
 
-### 已有的缓解措施
+**2. 端口 5000 被占用，服务起不来**
 
-- **限流**：`/api/*` 按固定窗口限流，每个来源每分钟最多 `RATE_LIMIT_PER_MINUTE`（默认 `60`）次，超限返回 `429` 并带 `Retry-After`（前端据此显示倒计时并冷却）；设为 `0` 关闭限流（不建议）。
-- **限流 key 不可伪造**：来源地址默认取 **TCP 对端地址**，**不信任 `X-Forwarded-For`**（`TRUST_PROXY` 默认关闭）。否则任何客户端随手伪造该头就能把限流键换成任意值，等同于绕开限流。
-- **跨站 Origin 拦截**：来自非允许来源的跨站请求返回 `403`，用于挡住「你浏览的恶意网页偷偷跨站 `POST` 到 `127.0.0.1:5000/api/*`」这类攻击。
-- **安全响应头**：所有响应统一附加 `X-Content-Type-Options`、`X-Frame-Options`、`Referrer-Policy` 等。
-- **前端渲染**：服务端文本一律走 `textContent`，不使用 `innerHTML`。
+在 `.env` 里改 `PORT=8080` 后重启，并访问新端口。查看占用进程：
 
-> 这些缓解**不等于鉴权**：限流只提高滥用成本，`Origin` 拦截挡不住非浏览器客户端（`curl`、脚本、局域网内的其他程序）。
-> 因此**只应在可信网络中使用**，不要把端口映射到公网。
+```powershell
+Get-NetTCPConnection -LocalPort 5000 -State Listen | Select-Object OwningProcess
+```
 
-### 数据流向
+**3. 局域网能 ping 通，但页面打不开**
 
-- API Key 只保存在你本机的 `.env` 中，仓库已通过 `.gitignore` 忽略 `.env`。
-- 音频和文本只会发送到你配置的 API 地址（默认是硅基流动），不会上传到其他任何地方。
+Windows 防火墙默认拦截入站连接。首次启动时允许「专用网络」，或以管理员身份添加规则：
 
-### 漏洞报告
+```powershell
+New-NetFirewallRule -DisplayName "SiliconflowSTT 5000" -Direction Inbound `
+  -Protocol TCP -LocalPort 5000 -Action Allow -Profile Private
+```
 
-- **不要**开公开 issue。请通过 GitHub Security Advisory 私密上报，支持的版本范围、响应时限与已知未修风险见 [SECURITY.md](SECURITY.md)。
+同时确认 `.env` 中是 `HOST=0.0.0.0`，且修改后已重启进程。
 
-## 与上游同步
+**4. 页面显示「未配置」，或改了 `.env` 没生效**
 
-本仓库会跟随上游 [siliconflow-speech-to-text](https://github.com/Qianxia666/siliconflow-speech-to-text) 更新功能代码，并重新打包 `dist/SiliconflowSTT.exe`。
+依次检查：`.env` 与 exe 是否同目录；文件名是否为 `.env` 而不是 `.env.txt`；编码是否为 UTF-8（ANSI/GBK 通常会让整个文件被忽略，控制台有告警）；是否存在同名系统环境变量覆盖了文件值；改完是否重启。若返回 `401`，则是 Key 错误、失效或余额不足。
 
-## 变更记录与贡献
+**5. 杀毒软件报毒或 SmartScreen 拦截**
 
-| 文档 | 内容 |
-| --- | --- |
-| [CHANGELOG.md](CHANGELOG.md) | 版本变更记录，遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) + [SemVer](https://semver.org/lang/zh-CN/)；含当前未完成项（`Planned`） |
-| [CONTRIBUTING.md](CONTRIBUTING.md) | 本地开发环境、提交前四条自查、代码风格硬约束、PR 要求 |
-| [SECURITY.md](SECURITY.md) | 支持的版本范围、漏洞报告渠道（GitHub Security Advisory）、部署威胁模型、已知未修风险 |
-| [LICENSE](LICENSE) | MIT 许可证 |
-| [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) | Contributor Covenant 2.1 中文正文，含本项目越界行为清单（公开 API Key、他人音频与转录文本）与报告 / 执行流程 |
+PyInstaller onefile 且未签名的程序常见误报。可加入信任，或按[从源码构建 exe](#从源码构建-exe)自行打包。
 
-- 发现 bug / 想加功能：请先开 Issue，附版本、复现步骤、期望行为与实际行为。
-- 提 PR 前请把 [开发者指南](#开发者指南) 里的四条自查跑完，并把真实输出贴进 PR 描述。
-- 安全问题**不要**开公开 issue，请按 [SECURITY.md](SECURITY.md) 私密上报。
+### 贡献与许可
 
-## 许可证
+本项目采用 [MIT](LICENSE) 许可证，与上游一致。发现 bug 请先开 Issue，附版本、复现步骤与期望结果；安全问题请按 [SECURITY.md](SECURITY.md) 私密上报，不要开公开 Issue。
 
-与上游一致，采用 [MIT](LICENSE) 许可证。
+开发环境与提交前自查（Windows）：
+
+```powershell
+py -3 -m venv .venv
+.venv\Scripts\pip install -r requirements-dev.txt
+.venv\Scripts\python -m pytest -q
+.venv\Scripts\ruff check . --exclude .venv
+.venv\Scripts\python -m compileall -q app.py
+.venv\Scripts\python -m pip_audit -r requirements.txt
+node tests/js/cooldown_state.test.mjs
+```
+
+当前快照的本地实测：`pytest -q` → 189 passed（Node 可用时包含前端契约用例；无 Node 时该用例跳过），`node tests/js/cooldown_state.test.mjs` → 5/5，`node tests/js/script_contract.test.mjs` → 17/17。
+
+CI 定义在 `.github/workflows/ci.yml`，在 Ubuntu 上执行 ruff、pytest + Node 契约测试与 pip-audit，不产出 exe；Windows 可执行文件需在 Windows 上用 `build_windows.bat` 构建。代码风格与 PR 要求见 [CONTRIBUTING.md](CONTRIBUTING.md)，版本变更见 [CHANGELOG.md](CHANGELOG.md)。
+
+<a id="english"></a>
+
+## English
+
+### Overview
+
+This repository packages the single-file Flask application from [Qianxia666/siliconflow-speech-to-text](https://github.com/Qianxia666/siliconflow-speech-to-text) as a Windows executable. `app.py` is bundled into `SiliconflowSTT.exe` with PyInstaller `--onefile`, while `templates/` and `static/` are embedded through `--add-data`. At launch, waitress serves the app locally and the default browser opens `http://127.0.0.1:5000` after 1.5 seconds. Audio and text are sent only to the OpenAI-compatible endpoint you configure in `.env` — there is no additional relay.
+
+Compared with the Linux edition, only the delivery format differs:
+
+| Aspect | Windows single-file edition (this repo) | Upstream Linux edition |
+| --- | --- | --- |
+| Artifact | `SiliconflowSTT.exe` (PyInstaller onefile) | Python source |
+| Prerequisite | Double-click; no Python needed | Python 3.9+ and dependencies |
+| Configuration | `.env` next to the exe | `.env` in the working directory or environment variables |
+| Build | `build_windows.bat` runs PyInstaller | No exe build step |
+
+### Features
+
+- **Double-click deployment** — One `SiliconflowSTT.exe` embeds the templates and static assets; the target machine needs no Python, pip, or virtualenv.
+- **Local web UI** — waitress serves the app and opens `http://127.0.0.1:5000` automatically, with file picker and drag-and-drop, source/summary/notes views, one-click copy, and request cancellation.
+- **Configurable transcription upstream** — Point `S2T_API_URL`, `S2T_API_KEY`, and `S2T_MODEL` at any OpenAI-compatible transcription endpoint. Defaults to SiliconFlow with `FunAudioLLM/SenseVoiceSmall`.
+- **Text calibration** — A chat model removes filler words, repetitions, and homophone errors. If calibration fails, the raw transcript is returned with a warning.
+- **Map/Reduce summarization** — Text is chunked at `CHUNK_TARGET_SIZE`, key points are extracted concurrently, then merged into a coherent summary.
+- **Structured notes** — A draft → self-check → refine prompt chain produces structured academic notes, with chunked merging for long input.
+- **Chunking and retries** — Chunking starts above `CHUNK_PROCESSING_THRESHOLD` characters; upstream 408, 425, 429, 500, 502, 503, and 504 responses retry with linear backoff, then surface a clear error.
+- **OpenAI-compatible API** — Exposes the virtual models `s2t-calibrated` and `s2t-summarized` for third-party clients behind Bearer authentication.
+- **Loopback by default** — `HOST` defaults to `127.0.0.1`; `/api/*` additionally has rate limiting, cross-site Origin checks, and hardening headers.
+
+### How it works
+
+```mermaid
+flowchart LR
+    A["Double-click SiliconflowSTT.exe"] --> B["Read .env next to the exe<br/>existing env vars win"]
+    B --> C["waitress listens on HOST:PORT"]
+    C --> D["Browser opens the web UI<br/>http://127.0.0.1:5000"]
+    D --> E["Pick or drop an audio file"]
+    E --> F["POST /api/transcribe"]
+    F --> G["Request S2T_API_URL"]
+    G --> H["Upstream STT returns text"]
+    H --> I{"OPT_API_KEY configured?"}
+    I -->|Yes| J["Calibrate / summarize / notes"]
+    I -->|No| K["Return transcript only"]
+    J --> L["Render result"]
+    K --> L
+```
+
+Third-party clients take a second entry point: `POST /v1/audio/transcriptions` (Bearer auth) feeds the same upstream transcription and uses `model` to decide whether calibration or summarization follows.
+
+### Quick start
+
+#### Use the prebuilt exe
+
+1. Download `SiliconflowSTT.exe` from [Releases](https://github.com/Qianxia666/siliconflow-speech-to-text-windows/releases). Build artifacts are not tracked (`dist/` and `*.exe` are in `.gitignore`); if no Windows build is published yet, build it yourself as described below.
+2. Create a dedicated folder and put the exe and `.env` side by side.
+3. Copy [.env.example](.env.example) to `.env` and fill in at least these three values:
+
+   ```ini
+   S2T_API_URL=https://api.siliconflow.cn/v1/audio/transcriptions
+   S2T_API_KEY=sk-your-key
+   S2T_MODEL=FunAudioLLM/SenseVoiceSmall
+   ```
+
+4. Double-click the exe, or start it from PowerShell:
+
+   ```powershell
+   Start-Process .\SiliconflowSTT.exe
+   ```
+
+A console window prints the configuration check and the listening address — keep it open. The browser then opens `http://127.0.0.1:5000`. The folder should look like this:
+
+```text
+D:\SiliconflowSTT\
+├─ SiliconflowSTT.exe
+└─ .env
+```
+
+> The exe reads only the `.env` in its own directory. The `.env` file is never embedded into the executable.
+> Unsigned executables may trigger SmartScreen on first run; choose "More info" → "Run anyway".
+
+#### Build the exe from source
+
+Requires Python 3.9+ with **Add python.exe to PATH** enabled during installation.
+
+```powershell
+git clone https://github.com/Qianxia666/siliconflow-speech-to-text-windows.git
+cd siliconflow-speech-to-text-windows
+.\build_windows.bat
+```
+
+`build_windows.bat` checks Python, installs `requirements.txt` plus `pyinstaller`, and invokes PyInstaller. The equivalent manual command:
+
+```powershell
+python -m pip install --upgrade pip
+python -m pip install -r requirements.txt pyinstaller
+python -m PyInstaller --noconfirm --clean --onefile --console --name SiliconflowSTT `
+  --add-data "templates;templates" --add-data "static;static" app.py
+```
+
+The output is `dist\SiliconflowSTT.exe`. The `;` in `--add-data` is the Windows separator — use `:` on macOS or Linux. Keep `--console` so startup logs remain visible.
+
+#### LAN access
+
+`HOST` defaults to `127.0.0.1`, which is reachable only from the local machine. To use the UI from a phone or another computer, edit `.env` and restart the exe:
+
+```ini
+HOST=0.0.0.0
+PORT=5000
+```
+
+Find the machine's IPv4 address with `ipconfig`, then open `http://192.168.x.x:5000` from the other device.
+
+- Direct IP access works without extra configuration: with a wildcard listener, the cross-site guard accepts IP-literal hosts.
+- Access through a domain (for example `stt.example.com` behind a reverse proxy) requires listing it in `ALLOWED_ORIGIN_HOSTS=stt.example.com`; otherwise `POST /api/*` returns `403`.
+- If `HOST` is set to a specific NIC address, the auto-opened `127.0.0.1` URL will not work; use that IP instead.
+- When listening on all interfaces, the startup banner prints an extra warning. `/api/*` has no authentication, so anyone who can reach the port can spend your upstream quota. For anything beyond a trusted LAN, place the service behind a reverse proxy and set `API_ACCESS_TOKEN`; see [Security design](#security-design).
+
+### Configuration
+
+The `.env` file must sit next to the exe, one `KEY=VALUE` per line, with `#` starting a comment. A leading `export ` and surrounding single or double quotes are stripped. The file must be UTF-8 (BOM allowed); saving it as ANSI/GBK in Notepad usually fails to decode, so the app logs a warning and ignores the whole file. Existing environment variables take precedence over `.env` values.
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `S2T_API_URL` | `https://api.siliconflow.cn/v1/audio/transcriptions` | Transcription endpoint; must be an http/https URL |
+| `S2T_API_KEY` | empty | Transcription key; the UI shows "not configured" when empty |
+| `S2T_MODEL` | `FunAudioLLM/SenseVoiceSmall` | Model name sent upstream |
+| `OPT_API_URL` | `https://api.openai.com/v1/chat/completions` | Chat endpoint; set it explicitly when using SiliconFlow |
+| `OPT_API_KEY` | empty | Text-processing key; calibration, summary, and notes stay disabled without it |
+| `OPT_MODEL` | empty | Default chat model |
+| `CALIBRATION_MODEL` | same as `OPT_MODEL` | Model used for calibration |
+| `SUMMARY_MODEL` | same as `OPT_MODEL` | Model used for summaries |
+| `NOTES_MODEL` | same as `OPT_MODEL` | Model used for notes |
+| `API_ACCESS_TOKEN` | empty | Bearer token for `/v1/*`; when empty, `/v1/*` returns `503`; no effect on `/api/*` |
+| `HOST` | `127.0.0.1` | Listen address; only wildcard values such as `0.0.0.0` bind all interfaces |
+| `PORT` | `5000` | Listen port, 1–65535 |
+| `ALLOWED_ORIGIN_HOSTS` | empty | Comma-separated hostnames allowed to call `/api/*` cross-site; hostnames only, no scheme or port |
+| `RATE_LIMIT_PER_MINUTE` | `60` | Fixed-window limit per client per minute on `/api/*`; `0` disables it; does not apply to `/v1/*` |
+| `TRUST_PROXY` | empty (off) | Uses the right-most `X-Forwarded-For` hop as the rate-limit key; enable only behind your own proxy |
+| `MAX_UPLOAD_MB` | `100` | Per-file upload limit in MB; the request body allows 1 MB of multipart overhead on top |
+| `MAX_TEXT_CHARS` | `250000` | Character limit for a single text-processing call |
+| `API_TIMEOUT_SECONDS` | `300` | Upstream request timeout, 5–1800 seconds |
+| `RETRY_ATTEMPTS` | `3` | Attempts per upstream call, 1–10 |
+| `RETRY_BACKOFF_SECONDS` | `2` | Linear backoff base: after failure n, wait base × n seconds, 1–60 |
+| `CHUNK_TARGET_SIZE` | `5000` | Chunk size for long text, 500–50000 characters |
+| `CHUNK_PROCESSING_THRESHOLD` | `5500` | Chunking starts above this character count and never below `CHUNK_TARGET_SIZE` |
+| `MAX_CONCURRENT_WORKERS` | `3` | Concurrent chunk workers, 1–16 |
+| `S2T_NO_BROWSER` | empty | Set to `1` to skip opening the browser at startup |
+
+Out-of-range integers fall back to the default with a warning in the console, so a bad config never prevents startup. [.env.example](.env.example) covers the core settings (`HOST` and `ALLOWED_ORIGIN_HOSTS` are provided as comments); add `RATE_LIMIT_PER_MINUTE`, `TRUST_PROXY`, and `S2T_NO_BROWSER` yourself when needed.
+
+SiliconFlow text-processing example:
+
+```ini
+OPT_API_URL=https://api.siliconflow.cn/v1/chat/completions
+OPT_API_KEY=sk-your-key
+OPT_MODEL=<a chat model available in your console>
+```
+
+Temporary overrides from PowerShell (nothing is written to `.env`):
+
+```powershell
+$env:S2T_NO_BROWSER = "1"   # do not open a browser for this run
+$env:PORT = "8080"
+.\SiliconflowSTT.exe
+```
+
+### Usage
+
+#### Web UI
+
+1. Pick or drop an audio file. The UI mentions MP3, WAV, M4A, and FLAC; the formats actually accepted depend on the upstream endpoint.
+2. Click "Start transcription". The app transcribes first and then calibrates when the OPT settings are complete; a calibration failure falls back to the raw transcript with an explanatory message.
+3. "Generate summary" and "Generate notes" process the current text; results switch between the source, summary, and notes tabs.
+4. "Copy" copies the visible view; "Cancel" aborts the in-flight request.
+5. The capability panel in the sidebar shows whether each of the four features is available, matching `/healthz`.
+
+Closing the console window stops the server. `.env` is read at startup only; restart the process after editing it.
+
+#### HTTP routes
+
+| Method | Path | Auth | Description |
+| --- | --- | --- | --- |
+| `GET` | `/` | none | Bundled web UI |
+| `GET` | `/healthz` | none | Health check with per-feature configuration flags |
+| `GET` | `/static/*` | none | Static assets; `/style.css`, `/script.js`, `/favicon.svg` are legacy aliases |
+| `GET` | `/v1/models` | Bearer | Lists `s2t-calibrated` and `s2t-summarized` |
+| `POST` | `/v1/audio/transcriptions` | Bearer | OpenAI-compatible transcription with `file`, `model`, `response_format` |
+| `POST` | `/api/transcribe` | none | Web UI upload via `audio_file`; returns transcript plus calibration result |
+| `POST` | `/api/recalibrate` | none | Web UI JSON field `raw_transcription` |
+| `POST` | `/api/summarize` | none | Web UI JSON field `text_to_summarize` |
+| `POST` | `/api/generatenote` | none | Web UI JSON field `text_to_process` |
+
+#### OpenAI-compatible API
+
+When `API_ACCESS_TOKEN` is empty, every `/v1/*` request returns `503`. Once set, requests must send `Authorization: Bearer <token>` or they get `401`.
+
+```powershell
+$env:API_ACCESS_TOKEN = "your-local-token"   # must match the server .env
+
+curl.exe http://127.0.0.1:5000/v1/models `
+  -H "Authorization: Bearer $env:API_ACCESS_TOKEN"
+
+curl.exe http://127.0.0.1:5000/v1/audio/transcriptions `
+  -H "Authorization: Bearer $env:API_ACCESS_TOKEN" `
+  -F "file=@D:\audio\meeting.m4a" `
+  -F "model=s2t-calibrated" `
+  -F "response_format=json"
+```
+
+- `s2t-calibrated`: transcription plus calibration. On failure the raw transcript is returned with an `x_warning` field.
+- `s2t-summarized`: transcription, calibration, and summarization. On failure the best available text is returned with an `x_warning` field.
+- `response_format` accepts `json`, `text`, and `verbose_json`; `text` returns plain text, and `verbose_json` has the same JSON shape as `json`.
+- `model` must be one of the two virtual names; the real upstream model comes from the server's `.env`.
+
+#### Token authentication
+
+`API_ACCESS_TOKEN` protects `/v1/*` only: when unset, the whole prefix returns `503`; when set, every request must carry `Authorization: Bearer <token>`. The token is a single string from `.env` — there are no user accounts, multiple tokens, or expiry. `/api/*` performs no token check and belongs on a trusted network only. See [Security design](#security-design) for the comparison implementation.
+
+### Security design
+
+Only mechanisms that exist in the code are listed here:
+
+- **Loopback by default** — `HOST` defaults to `127.0.0.1`, so nothing outside the machine can connect. This is the primary control for an unauthenticated `/api/*` surface.
+- **Two surfaces, two trust models** — `/v1/*` requires `API_ACCESS_TOKEN`; `/api/*` serves the bundled page, has no token auth, and relies on origin checks and rate limiting.
+- **Constant-time comparison** — Bearer tokens on `/v1/*` are compared with `hmac.compare_digest`, avoiding byte-by-byte prefix leakage.
+- **Cross-site Origin guard** — `POST /api/*` validates the `Origin` host against loopback hosts, the configured `HOST`, and `ALLOWED_ORIGIN_HOSTS`. `Origin: null` is treated as cross-site; requests without `Origin` (such as `curl`) are allowed. With a wildcard listener only IP-literal hosts pass, so a DNS-rebinding page still fails.
+- **Fixed-window rate limiting** — `/api/*` allows 60 requests per client per minute by default; excess requests get `429` with `Retry-After`, which the UI turns into a countdown. The key is the TCP peer address by default; `X-Forwarded-For` is ignored unless `TRUST_PROXY` is enabled, and the key table is capped at 10000 entries.
+- **Upload and text limits** — Request bodies are capped at `MAX_UPLOAD_MB` plus 1 MB of multipart overhead and rejected with `413`; text longer than `MAX_TEXT_CHARS` is rejected as well.
+- **Error redaction** — Upstream error details returned to clients are truncated to 200 characters, with configured keys and `sk-`-shaped tokens replaced by a placeholder.
+- **Hardening headers and rendering** — Every response carries `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, and `Referrer-Policy: no-referrer`; the CSP restricts scripts, connections, fonts, and form actions to the same origin, allows `data:` images, and permits inline styles. Server-provided text is rendered via `textContent` only.
+- **Secrets stay local** — `.env` is git-ignored; keys are stored only on your machine.
+
+Rate limiting and Origin checks are not authentication and do not stop non-browser clients. Do not expose the port directly to the public internet.
+
+### Project layout
+
+<details>
+<summary>Expand the directory tree</summary>
+
+```text
+app.py                    Single-file Flask app: config, auth, routes, text pipeline, entry point
+build_windows.bat         One-shot build script (check Python, install deps, run PyInstaller)
+templates/index.html      Web UI template (also carries app_config for the frontend)
+static/style.css          Styles
+static/script.js          Frontend logic (upload, cancel, view switching, copy, 429 cooldown)
+static/favicon.svg        Icon
+tests/conftest.py         Shared pytest fixtures
+tests/test_*.py           Ten test modules (auth, chunking, config, frontend contract, health, JS contract, rate limit, banner, pipeline, transcription)
+tests/js/                 Node contract tests (cooldown_state, script_contract) and a benchmark
+requirements.txt          Runtime dependencies with lower and upper bounds
+requirements-dev.txt      pytest / ruff / pip-audit and friends (includes -r requirements.txt)
+.env.example              Configuration template to copy as .env
+.github/workflows/ci.yml  CI: ruff, pytest + Node contracts, pip-audit
+CHANGELOG.md              Change log (Keep a Changelog + SemVer)
+CONTRIBUTING.md           Development workflow and pre-submit checks
+SECURITY.md               Vulnerability reporting and threat model
+CODE_OF_CONDUCT.md        Code of conduct
+LICENSE                   MIT
+```
+
+</details>
+
+Build outputs `build/`, `dist/`, `*.spec`, and `.venv/` are ignored by `.gitignore` and are not part of the repository.
+
+### FAQ
+
+**1. `POST /api/*` returns 403**
+
+The page was opened through a domain or from `file://`, and the service rejected the cross-site request. Add that hostname to `ALLOWED_ORIGIN_HOSTS` (comma-separated, hostnames only) and restart the exe. Direct IP access needs no configuration.
+
+**2. Port 5000 is already in use**
+
+Set `PORT=8080` in `.env`, restart, and use the new port. Inspect the current listener:
+
+```powershell
+Get-NetTCPConnection -LocalPort 5000 -State Listen | Select-Object OwningProcess
+```
+
+**3. The machine answers ping but the page does not load**
+
+Windows Firewall blocks inbound connections by default. Allow access on the private network on first launch, or add a rule from an elevated PowerShell:
+
+```powershell
+New-NetFirewallRule -DisplayName "SiliconflowSTT 5000" -Direction Inbound `
+  -Protocol TCP -LocalPort 5000 -Action Allow -Profile Private
+```
+
+Also confirm that `.env` sets `HOST=0.0.0.0` and that the process was restarted.
+
+**4. The UI says "not configured", or `.env` edits have no effect**
+
+Check in order: is `.env` in the same folder as the exe; is the file named `.env` rather than `.env.txt`; is it UTF-8 (ANSI/GBK usually makes the whole file ignored, with a console warning); does an environment variable of the same name override it; was the process restarted. A `401` instead means the key is wrong, revoked, or out of quota.
+
+**5. Antivirus flags the exe, or SmartScreen blocks it**
+
+This is a common false positive for unsigned PyInstaller onefile builds. Add an exception, or [build from source](#build-the-exe-from-source) yourself.
+
+### Contributing and license
+
+Licensed under [MIT](LICENSE), matching upstream. File bugs through GitHub Issues with the version, reproduction steps, and expected behavior. Report security issues privately as described in [SECURITY.md](SECURITY.md); do not open a public issue for them.
+
+Development setup and pre-submit checks on Windows:
+
+```powershell
+py -3 -m venv .venv
+.venv\Scripts\pip install -r requirements-dev.txt
+.venv\Scripts\python -m pytest -q
+.venv\Scripts\ruff check . --exclude .venv
+.venv\Scripts\python -m compileall -q app.py
+.venv\Scripts\python -m pip_audit -r requirements.txt
+node tests/js/cooldown_state.test.mjs
+```
+
+Measured on the current snapshot: `pytest -q` reports 189 passed (the frontend contract test is included when Node is available and skipped otherwise), `node tests/js/cooldown_state.test.mjs` passes 5/5, and `node tests/js/script_contract.test.mjs` passes 17/17.
+
+CI lives in `.github/workflows/ci.yml` and runs ruff, pytest with the Node contract tests, and pip-audit on Ubuntu; it does not produce an exe. Build the Windows binary with `build_windows.bat` on Windows. Style rules and PR requirements are in [CONTRIBUTING.md](CONTRIBUTING.md); changes are tracked in [CHANGELOG.md](CHANGELOG.md).
