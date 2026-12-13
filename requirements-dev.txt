@@ -13,7 +13,7 @@
 # 同样保留下界 + 上界，理由见 requirements.txt 顶部说明。
 -r requirements.txt
 pytest>=9.2.0,<10
-ruff>=0.9,<1
+ruff>=0.17.6,<1
 pip-audit>=2.7,<3
 # 构建/打包工具链也算供应链：setuptools < 84.1 存在 7 条已知漏洞
 # （PYSEC-2025-49 / PYSEC-2026-1918 / PYSEC-2026-3447 / GHSA-xmj3-9gf7-h52w），
