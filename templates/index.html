@@ -2,8 +2,13 @@
 <html lang="zh-CN">
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+    <meta name="color-scheme" content="light">
     <meta name="theme-color" content="#f3f3f3">
+    <!-- 后端参数载体：CSP script-src 'self' 下内联 <script> 可能被阻断，故用 meta 携带；
+         tojson 产出 JSON，forceescape 转义属性内的引号，避免破坏属性边界。 -->
+    <meta name="app-config" content="{{ app_config|tojson|forceescape }}">
+    <meta name="description" content="在本机运行的语音转写工具：上传音频得到可编辑文字，并可做文本校准、智能摘要与结构化笔记。">
     <title>语音转写 · Windows 版</title>
     <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
     <link rel="icon" href="{{ url_for('static', filename='favicon.svg') }}" type="image/svg+xml">
@@ -26,23 +31,27 @@
             <path d="M13.5 17h7.5M17.25 13.5v7"></path>
         </svg>
     </span>
-    <div class="app-title">
-        <strong>语音转写</strong>
-        <span>Windows 桌面版</span>
-    </div>
+    <h1 class="app-title">语音转写 <span class="app-sub">Windows 桌面版</span></h1>
     <div class="title-right">
         <span class="local-chip"><i aria-hidden="true"></i>本地运行</span>
-        <a class="title-link" href="{{ repository_url }}" target="_blank" rel="noopener noreferrer">GitHub</a>
+        <a class="title-link" href="{{ repository_url }}" target="_blank" rel="noopener noreferrer">GitHub<span class="visually-hidden">（在新窗口打开项目主页）</span></a>
     </div>
 </header>
 
-<div class="cmdbar" role="toolbar" aria-label="转录命令">
+<div class="cmdbar" role="group" aria-label="转录命令">
     <button type="submit" form="transcriptionForm" id="submitBtn" class="cmd cmd-accent" disabled>
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M12 16V4"></path><path d="m7 9 5-5 5 5"></path>
             <path d="M4 16v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"></path>
         </svg>
         <span data-button-label>开始转录</span>
+    </button>
+
+    <button type="button" id="cancelBtn" class="cmd cmd-danger" hidden>
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M6 6l12 12M18 6L6 18"></path>
+        </svg>
+        <span data-button-label>取消</span>
     </button>
 
     <span class="cmd-sep" aria-hidden="true"></span>
@@ -68,7 +77,7 @@
 
     <span class="cmd-grow"></span>
 
-    <button type="button" id="copyBtn" class="cmd cmd-quiet" disabled title="复制当前内容">
+    <button type="button" id="copyBtn" class="cmd cmd-quiet" disabled title="复制当前视图的文本">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <rect x="9" y="9" width="11" height="11" rx="1.5"></rect>
             <path d="M5 15V5h10"></path>
@@ -81,11 +90,12 @@
     <aside class="side">
         <section class="card file-card" aria-labelledby="taskPanelTitle">
             <div class="card-head">
-                <h1 id="taskPanelTitle">任务</h1>
+                <h2 id="taskPanelTitle">任务</h2>
                 <span class="card-tag">{{ max_upload_mb }} MB</span>
             </div>
 
             <form id="transcriptionForm" data-testid="transcription-form">
+                <!-- 文件输入放在 label 内部：label 的 :focus-within 才能命中，键盘 Tab 到隐藏输入时焦点环可见 -->
                 <label for="audioFile" id="audioFileLabel" class="picker" data-testid="upload-zone">
                     <span class="picker-icon" aria-hidden="true">
                         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
@@ -93,11 +103,13 @@
                         </svg>
                     </span>
                     <span class="picker-copy">
-                        <strong>选择音频文件</strong>
-                        <span>MP3、WAV、M4A、FLAC</span>
+                        <strong id="pickerTitle">选择音频文件</strong>
+                        <span id="pickerHint">MP3、WAV、M4A、FLAC · 最大 {{ max_upload_mb }} MB</span>
                     </span>
+                    <input type="file" id="audioFile" name="audio_file" accept="audio/*" required
+                           class="visually-hidden" aria-labelledby="pickerTitle" aria-describedby="pickerHint">
                 </label>
-                <input type="file" id="audioFile" name="audio_file" accept="audio/*" required class="visually-hidden">
+                <span id="fileAnnounce" class="visually-hidden" role="status" aria-live="polite" aria-atomic="true"></span>
 
                 <div id="fileSummary" class="file-row" hidden>
                     <span class="file-avatar" aria-hidden="true">
@@ -122,37 +134,52 @@
             </div>
             <ul class="cap-list">
                 <li>
-                    <span class="cap-label"><i class="cap-dot {{ 'on' if s2t_configured else '' }}"></i>语音转录</span>
+                    <span class="cap-label"><i class="cap-dot {{ 'on' if s2t_configured else '' }}" aria-hidden="true"></i>语音转录</span>
                     <span class="cap-value">{{ '可用' if s2t_configured else '未配置' }}</span>
                 </li>
                 <li>
-                    <span class="cap-label"><i class="cap-dot {{ 'on' if calibration_configured else '' }}"></i>文本校准</span>
+                    <span class="cap-label"><i class="cap-dot {{ 'on' if calibration_configured else '' }}" aria-hidden="true"></i>文本校准</span>
                     <span class="cap-value">{{ '可用' if calibration_configured else '未配置' }}</span>
                 </li>
                 <li>
-                    <span class="cap-label"><i class="cap-dot {{ 'on' if summary_configured else '' }}"></i>智能摘要</span>
+                    <span class="cap-label"><i class="cap-dot {{ 'on' if summary_configured else '' }}" aria-hidden="true"></i>智能摘要</span>
                     <span class="cap-value">{{ '可用' if summary_configured else '未配置' }}</span>
                 </li>
                 <li>
-                    <span class="cap-label"><i class="cap-dot {{ 'on' if notes_configured else '' }}"></i>结构笔记</span>
+                    <span class="cap-label"><i class="cap-dot {{ 'on' if notes_configured else '' }}" aria-hidden="true"></i>结构笔记</span>
                     <span class="cap-value">{{ '可用' if notes_configured else '未配置' }}</span>
                 </li>
             </ul>
+            <p class="cap-hint" id="capHint" hidden></p>
         </section>
 
         <p class="side-note">文本处理上限 {{ max_text_chars }} 字符 · 数据仅在本机流转</p>
     </aside>
 
     <main class="workspace content" aria-labelledby="workspaceTitle">
-        <div class="tabs" role="tablist" aria-label="结果视图">
-            <button type="button" id="sourceTab" class="tab is-active" role="tab" aria-selected="true" aria-controls="resultContent" data-view="source">原文</button>
-            <button type="button" id="summaryTab" class="tab" role="tab" aria-selected="false" aria-controls="resultContent" data-view="summary" disabled>摘要</button>
-            <button type="button" id="notesTab" class="tab" role="tab" aria-selected="false" aria-controls="resultContent" data-view="notes" disabled>笔记</button>
-            <span class="tab-grow"></span>
+        <h2 id="workspaceTitle" class="visually-hidden">转写结果</h2>
+
+        <div class="workspace-bar">
+            <div class="tabs" role="tablist" aria-label="结果视图">
+                <button type="button" id="sourceTab" class="tab is-active" role="tab"
+                        aria-selected="true" aria-controls="resultContent" tabindex="0" data-view="source">原文</button>
+                <button type="button" id="summaryTab" class="tab" role="tab"
+                        aria-selected="false" aria-controls="resultContent" tabindex="-1" data-view="summary" disabled>摘要</button>
+                <button type="button" id="notesTab" class="tab" role="tab"
+                        aria-selected="false" aria-controls="resultContent" tabindex="-1" data-view="notes" disabled>笔记</button>
+            </div>
             <span id="workspaceStatus" class="doc-state" data-state="idle">等待音频</span>
         </div>
 
-        <div id="statusMessage" class="status-message" role="status" aria-live="polite" hidden></div>
+        <div id="statusMessage" class="status-message" role="status" aria-live="polite" aria-atomic="true" hidden></div>
+
+        <div id="uploadProgress" class="progress" hidden>
+            <div class="progress-track" id="uploadProgressTrack" role="progressbar"
+                 aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-labelledby="uploadProgressText">
+                <span class="progress-fill" id="uploadProgressFill"></span>
+            </div>
+            <span class="progress-text" id="uploadProgressText">上传 0%</span>
+        </div>
 
         <div class="doc">
             <div id="emptyState" class="blank" data-testid="empty-state">
@@ -163,7 +190,7 @@
                         <path d="M34 56h22M34 66h14"></path>
                     </svg>
                 </span>
-                <h3 id="workspaceTitle">还没有转录结果</h3>
+                <h3>还没有转录结果</h3>
                 <p>先选一个音频文件，再点上方「开始转录」。</p>
                 <ol class="blank-steps">
                     <li><b>1</b>选择音频</li>
@@ -172,16 +199,21 @@
                 </ol>
             </div>
 
-            <article id="resultContent" class="result" role="tabpanel" aria-live="polite" hidden>
+            <article id="resultContent" class="result" role="tabpanel" aria-labelledby="sourceTab" hidden>
                 <header class="result-head">
                     <span id="activeViewLabel" class="result-view">原文</span>
                     <span id="resultStats" class="result-stats">0 字符</span>
                 </header>
-                <pre id="transcriptionResult" class="result-text" tabindex="0"></pre>
+                <!-- tabindex=0：<pre> 可滚动，键盘用户必须能进入该区域用方向键滚动 -->
+                <pre id="transcriptionResult" class="result-text" tabindex="0" aria-labelledby="activeViewLabel"></pre>
             </article>
         </div>
     </main>
 </div>
+
+<noscript>
+    <p class="noscript">本页面需要 JavaScript 才能上传音频与展示结果。请在浏览器中启用 JavaScript 后刷新。</p>
+</noscript>
 
 <script src="{{ url_for('static', filename='script.js') }}"></script>
 </body>

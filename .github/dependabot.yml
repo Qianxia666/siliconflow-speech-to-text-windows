@@ -1,0 +1,39 @@
+# P5 siliconflow-speech-to-text-windows · Dependabot
+#
+# 两个 ecosystem 各自独立更新，互不牵连：
+#   - pip            : requirements.txt / requirements-dev.txt 的依赖升级
+#   - github-actions : 把 40 位 SHA 锁的 action 升到新版本（Dependabot 会改写 SHA）
+#
+# 为什么**没有** docker ecosystem：本仓库没有 Dockerfile（P5 的交付形态是
+# `dist/SiliconflowSTT.exe` + `build_windows.bat`，源码运行为 Flask 单文件），
+# 不存在的清单不配置——写了只会让 Dependabot 每天报「path not found」。
+#
+# 为什么**没有** npm ecosystem：仓库没有 package.json。前端契约测试用 Node 内置
+# `node:test`（tests/js/*.test.mjs），没有任何 npm 依赖可升级。
+#
+# 为什么 pip 的 upgrade 不设 `ignore`：P5 的清单是上下界（Flask>=3.1.3,<4 等），
+# 上界不会因为 Dependabot 开 PR 就自动放宽；跨大版本（如 Flask 4）需要人工改上界，
+# 这正是希望被 PR 提醒的事。
+
+version: 2
+updates:
+  - package-ecosystem: pip
+    directory: "/"
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "deps(pip)"
+    labels:
+      - dependencies
+
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "deps(actions)"
+    labels:
+      - dependencies
+      - ci

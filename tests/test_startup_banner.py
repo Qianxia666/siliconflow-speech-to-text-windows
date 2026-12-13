@@ -1,0 +1,173 @@
+"""``__main__`` 启动段回归（app.py:1689-1766）。
+
+为什么需要这组用例
+------------------
+启动段是模块级 ``if __name__ == "__main__":`` 块（``app.py:1689``），不是函数，
+``load_app`` 之类的 reload 永远走不到它 —— 这正是「改了启动段却拿不出用例」的原因。
+这里用 ``runpy.run_module("app", run_name="__main__")`` 真实执行该块，并把三个有
+副作用的外设换成探针：
+
+* ``waitress.serve``  → 记录 host/port，立即返回（真身会阻塞监听）；
+* ``threading.Timer`` → 记录 interval / daemon / start()，不真的等 1.5 秒；
+* ``webbrowser.open`` → 记录调用，避免测试机弹出浏览器。
+
+被测缺陷（上一轮落盘、当时零用例）
+----------------------------------
+1. ``app.py:1762`` 旧的 ``threading.Timer(1.5, ...).start()`` 是非守护线程，
+   用户关掉控制台后进程会被这个 1.5 秒定时器拖住不退出；
+2. ``app.py:1744-1745`` 监听地址直接拼进 URL，IPv6 字面量（``::1``）应加方括号，
+   否则打印出 ``http://::1:5000`` 这种不可点击的地址；
+3. ``app.py:1754`` 通配监听（``0.0.0.0`` / ``::`` / ``*``）要在启动时就提示
+   「局域网可访问」，非通配地址不得误报。
+
+打印双通道约定
+--------------
+配置自检里的告警 / 提示（``警告:`` / ``提示:`` 开头）一律写 stderr，纯信息
+（分隔线、``✓`` 项、``服务器正在启动``、``正在打开浏览器``）写 stdout，
+脚本化部署时只收 stderr 即可拿到全部告警。用例按 ``out`` / ``err`` 分别断言，
+防止有人把告警又改回 stdout。
+"""
+
+import runpy
+import threading
+import webbrowser
+
+import pytest
+import waitress
+from conftest import APP_ENV_KEYS, BASE_ENV
+
+STARTUP_TIMER_SECONDS = 1.5
+
+
+class _FakeTimer:
+    """``threading.Timer`` 探针：记录参数但不真正起线程。"""
+
+    def __init__(self, interval, function, args, kwargs):
+        self.interval = interval
+        self.function = function
+        self.args = args
+        self.kwargs = kwargs
+        self.daemon = False  # 与真实 threading.Timer 的默认值一致
+        self.started = False
+
+    def start(self):
+        self.started = True
+
+    def cancel(self):
+        self.started = False
+
+
+class _Probes:
+    def __init__(self):
+        self.timers = []
+        self.serve_calls = []
+        self.browser_calls = []
+
+
+@pytest.fixture
+def startup(monkeypatch, capsys):
+    """按给定环境变量执行一次 ``__main__`` 启动段，返回探针与双通道输出。
+
+    返回的 ``captured`` 带 ``out`` / ``err`` 两个属性：告警类消息在 ``err``，
+    纯启动信息在 ``out``。
+    """
+
+    def _run(**overrides):
+        for key in APP_ENV_KEYS:
+            monkeypatch.delenv(key, raising=False)
+        for key, value in {**BASE_ENV, **overrides}.items():
+            if value is None:
+                monkeypatch.delenv(key, raising=False)
+            else:
+                monkeypatch.setenv(key, str(value))
+
+        probes = _Probes()
+
+        def _fake_timer(interval, function, args=None, kwargs=None):
+            timer = _FakeTimer(interval, function, args or (), kwargs or {})
+            probes.timers.append(timer)
+            return timer
+
+        def _fake_serve(app, **kwargs):
+            probes.serve_calls.append({"app": app, **kwargs})
+
+        monkeypatch.setattr(threading, "Timer", _fake_timer)
+        monkeypatch.setattr(webbrowser, "open", probes.browser_calls.append)
+        monkeypatch.setattr(waitress, "serve", _fake_serve)
+
+        # 真实执行 `if __name__ == "__main__":` 块；serve 已被替换，不会阻塞。
+        runpy.run_module("app", run_name="__main__")
+
+        return probes, capsys.readouterr()
+
+    return _run
+
+
+def test_startup_serves_on_configured_host_and_port(startup):
+    probes, captured = startup(HOST="127.0.0.1", PORT="5099")
+
+    assert len(probes.serve_calls) == 1, "启动段必须调用且只调用一次 serve()"
+    call = probes.serve_calls[0]
+    assert call["host"] == "127.0.0.1", "serve() 的 host 必须来自 HOST 配置，实际 " + str(call.get("host"))
+    assert call["port"] == 5099, "serve() 的 port 必须来自 PORT 配置，实际 " + str(call.get("port"))
+    assert "服务器正在启动，监听 http://127.0.0.1:5099" in captured.out, captured.out
+    assert "服务器正在启动" not in captured.err, "启动信息属于纯信息，不得写 stderr：" + captured.err
+
+
+def test_browser_timer_is_daemon_so_process_can_exit(startup):
+    probes, captured = startup()
+
+    assert len(probes.timers) == 1, "默认应创建一个打开浏览器的定时器"
+    timer = probes.timers[0]
+    assert timer.interval == STARTUP_TIMER_SECONDS, "定时器间隔应为 " + str(STARTUP_TIMER_SECONDS)
+    assert timer.daemon is True, "定时器必须是守护线程，否则关掉控制台后进程退出会被拖延"
+    assert timer.started is True, "定时器必须被 start()"
+    assert "正在打开浏览器" in captured.out, captured.out
+    assert probes.browser_calls == [], "定时器未到点，不得提前打开浏览器"
+
+
+def test_browser_launch_can_be_disabled(startup):
+    probes, captured = startup(S2T_NO_BROWSER="1")
+
+    assert probes.timers == [], "S2T_NO_BROWSER=1 时不得创建定时器"
+    assert probes.browser_calls == []
+    assert "正在打开浏览器" not in captured.out, captured.out
+
+
+def test_default_host_binds_loopback_only(startup):
+    """安全默认：不配 HOST 时只绑回环，启动横幅不得声称局域网可访问。"""
+    probes, captured = startup()
+
+    assert probes.serve_calls[0]["host"] == "127.0.0.1", (
+        "默认必须只绑回环（安全默认），实际 " + str(probes.serve_calls[0].get("host"))
+    )
+    assert "监听 http://127.0.0.1:" in captured.out, captured.out
+    assert "局域网内其他机器可访问页面" not in captured.err, (
+        "回环监听不得误报局域网暴露：" + captured.err
+    )
+    # /api/ 无鉴权的告警与回环默认值无关，必须照旧走 stderr。
+    assert "无鉴权" in captured.err, captured.err
+
+
+def test_explicit_wildcard_host_warns_about_lan_and_reports_rate_limit(startup):
+    probes, captured = startup(HOST="0.0.0.0", RATE_LIMIT_PER_MINUTE="30")
+
+    assert probes.serve_calls[0]["host"] == "0.0.0.0", "显式 HOST=0.0.0.0 必须原样透传给 serve()"
+    assert "监听 http://0.0.0.0:" in captured.out, captured.out
+    assert "无鉴权" in captured.err, "启动横幅必须点明 /api/ 无鉴权（走 stderr）"
+    assert "无鉴权" not in captured.out, "告警不得混进 stdout：" + captured.out
+    assert "30 次/分钟" in captured.err, "横幅必须显示生效的限流阈值，实际：" + captured.err
+    assert "局域网内其他机器可访问页面" in captured.err, "通配监听必须给出局域网暴露提示"
+
+
+def test_non_wildcard_host_has_no_lan_hint_and_ipv6_is_bracketed(startup):
+    probes, captured = startup(HOST="::1", RATE_LIMIT_PER_MINUTE="0")
+
+    assert probes.serve_calls[0]["host"] == "::1"
+    assert "http://[::1]:" in captured.out, "IPv6 监听地址必须加方括号，实际：" + captured.out
+    assert "http://::1:" not in captured.out, "不得打印不可点击的 IPv6 裸地址"
+    assert "局域网内其他机器可访问页面" not in captured.err, "非通配监听不得误报局域网暴露"
+    assert "已关闭" in captured.err, "RATE_LIMIT_PER_MINUTE=0 时横幅应显示限流已关闭"
+    assert "警告:" not in captured.out and "提示:" not in captured.out, (
+        "stdout 不得出现任何告警/提示行：" + captured.out
+    )

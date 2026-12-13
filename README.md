@@ -124,8 +124,12 @@ OPT_MODEL=Qwen/Qwen2.5-7B-Instruct
 | `CALIBRATION_MODEL` | 否 | 同 `OPT_MODEL` | 校准专用模型 |
 | `SUMMARY_MODEL` | 否 | 同 `OPT_MODEL` | 摘要专用模型 |
 | `NOTES_MODEL` | 否 | 同 `OPT_MODEL` | 笔记专用模型 |
-| `API_ACCESS_TOKEN` | 否 | 空 | 开启 OpenAI 兼容 API 时需要，用于 Bearer 鉴权 |
+| `API_ACCESS_TOKEN` | 否 | 空 | 开启 `/v1/*` OpenAI 兼容接口时需要，用于 Bearer 鉴权；留空则 `/v1/*` 一律返回 `503`。**对 `/api/*` 无效**（见 [安全与隐私](#安全与隐私)） |
+| `HOST` | 否 | `127.0.0.1` | 监听地址。**默认只绑回环**，仅本机可访问；确需对外服务才改为 `0.0.0.0`，并置于反向代理之后（见 [默认监听地址](#默认监听地址)） |
+| `ALLOWED_ORIGIN_HOSTS` | 否 | 空 | 额外允许调用 `/api/*` 的浏览器来源主机名（逗号分隔）。通过域名访问页面时必须配置；回环与 IP 直连默认放行 |
 | `PORT` | 否 | `5000` | 本地服务端口，被占用时可改成 `8080` 等 |
+| `RATE_LIMIT_PER_MINUTE` | 否 | `60` | `/api/*` 每分钟固定窗口限流上限，超限返回 `429` + `Retry-After`；`0` 表示关闭限流。**仅作用于 `/api/*`**，不影响 `/v1/*` |
+| `TRUST_PROXY` | 否 | 空（关闭） | 是否信任反向代理写回的 `X-Forwarded-For`。默认不信任，限流按 **TCP 对端地址**计数。**仅当本服务置于你自己可控的反向代理（Nginx / Caddy 等）之后，且回源端口不可被客户端直连时**才设为 `1`（或 `true` / `yes`）；否则客户端可伪造该头绕过限流 |
 | `MAX_UPLOAD_MB` | 否 | `100` | 单个音频上传大小上限（MB） |
 | `MAX_TEXT_CHARS` | 否 | `250000` | 单次处理的文本字符上限 |
 | `API_TIMEOUT_SECONDS` | 否 | `300` | 单次上游请求超时（秒） |
@@ -135,6 +139,27 @@ OPT_MODEL=Qwen/Qwen2.5-7B-Instruct
 | `CHUNK_PROCESSING_THRESHOLD` | 否 | `5500` | 超过该字符数才启用分块 |
 | `MAX_CONCURRENT_WORKERS` | 否 | `3` | 分块处理最大并发数 |
 | `S2T_NO_BROWSER` | 否 | 空 | 设为 `1` 时不自动打开浏览器 |
+
+> 上表的默认值是 `app.py` 里的真实默认值，越界会被夹到合法区间（例如 `RATE_LIMIT_PER_MINUTE` 限制在 `0`–`100000`）。
+> 示例文件 [.env.example](.env.example) 已收录本表全部运行时可调项，含 `HOST`、`PORT`、`RATE_LIMIT_PER_MINUTE`、`TRUST_PROXY`：
+> 把需要的那几行照抄到自己的 `.env` 并按需改值即可生效（改完需重启 exe）。
+
+## HTTP 接口
+
+除网页界面外，程序还暴露以下端点（默认 `http://127.0.0.1:5000`）：
+
+| 方法 | 路径 | 鉴权 | 说明 |
+| --- | --- | --- | --- |
+| `GET` | `/` | 无 | 内置网页界面 |
+| `GET` | `/healthz` | 无 | 健康检查，返回服务状态 |
+| `GET` | `/v1/models` | Bearer `API_ACCESS_TOKEN` | OpenAI 兼容的模型列表，含 `s2t-calibrated`、`s2t-summarized` |
+| `POST` | `/v1/audio/transcriptions` | Bearer `API_ACCESS_TOKEN` | OpenAI 兼容的转录接口 |
+| `POST` | `/api/transcribe` | **无** | 网页界面用：上传音频转写 |
+| `POST` | `/api/recalibrate` | **无** | 网页界面用：文本校准 |
+| `POST` | `/api/summarize` | **无** | 网页界面用：智能摘要 |
+| `POST` | `/api/generatenote` | **无** | 网页界面用：学术笔记 |
+
+> `/v1/*` 未设置 `API_ACCESS_TOKEN` 时返回 `503`（默认关闭）；`/api/*` **没有任何鉴权**，只应在本机或可信内网使用，详见 [安全与隐私](#安全与隐私)。
 
 ## 常见问题（FAQ）
 
@@ -213,28 +238,138 @@ python -m PyInstaller --noconfirm --clean --onefile --console --name Siliconflow
 
 > `--add-data` 的 `;` 分隔符仅适用于 Windows；在 macOS / Linux 上应使用 `:`。
 
+## 开发者指南
+
+想跑测试、改代码、提 PR，按下面走。完整流程（含代码风格硬约束与 PR 要求）见 [CONTRIBUTING.md](CONTRIBUTING.md)。
+
+### 1. 创建虚拟环境并安装开发依赖
+
+需要 Python 3.9+。
+
+Windows（`py -3` 指向已安装的 Python 3）：
+
+```bat
+py -3 -m venv .venv
+.venv\Scripts\pip install -r requirements-dev.txt
+```
+
+Linux / macOS：
+
+```bash
+python3 -m venv .venv
+.venv/bin/pip install -r requirements-dev.txt
+```
+
+`requirements-dev.txt` 已通过 `-r requirements.txt` 带上运行时依赖，**不要**再单独安装一遍 `requirements.txt`。
+
+### 2. 提交前自查（四条，必须全绿）
+
+```bash
+.venv/bin/python -m pytest -q
+.venv/bin/ruff check . --exclude .venv
+.venv/bin/python -m compileall -q app.py
+.venv/bin/python -m pip_audit -r requirements.txt
+```
+
+Windows 把 `.venv/bin/python` 换成 `.venv\Scripts\python`、`.venv/bin/ruff` 换成 `.venv\Scripts\ruff`。
+
+当前基线（本仓库快照，2026-12-12）：
+
+| 检查项 | 命令 | 结果 |
+| --- | --- | --- |
+| 测试 | `pytest -q` | `186 passed`（`tests/` 共 11 个文件：`conftest.py` + 10 个测试模块） |
+| 静态检查 | `ruff check . --exclude .venv` | 全部通过 |
+| 语法编译 | `python -m compileall -q app.py` | 通过（无输出） |
+| 依赖审计 | `pip_audit -r requirements.txt` | 需联网查询漏洞库，**以你本地实际输出为准** |
+
+### 3. 本地运行
+
+```bash
+.venv/bin/python app.py                                   # 自动打开 http://127.0.0.1:5000
+HOST=127.0.0.1 S2T_NO_BROWSER=1 .venv/bin/python app.py    # 仅本机监听、不自动开浏览器
+```
+
+### 4. 改动时必须遵守的约束
+
+- 项目刻意保持**单文件** `app.py`：新增路由必须带错误处理、显式映射 4xx / 5xx 状态码，并在 `tests/` 补正常路径 + 至少一个错误路径。
+- **新增环境变量必须三处同步**：`app.py` 默认值、`.env.example`、本 README 的「配置项说明」表。
+- 前端改动需覆盖 loading / empty / error 三态，保持键盘可达与可见焦点；服务端文本一律 `textContent` 渲染。
+- 依赖必须写「下界 + 上界」，新增依赖后重跑 `pip_audit`。
+
 ## 目录结构
 
 ```text
-app.py                 # 上游最新应用代码 + Windows 打包适配
+app.py                 # 应用代码（Flask 单文件，含 Windows 打包适配）
 templates/             # 网页模板
 static/                # 前端资源（样式、脚本、图标）
-requirements.txt       # 运行依赖
+tests/                 # 测试套件（11 个文件，186 个用例）
+requirements.txt       # 运行依赖（下界 + 上界约束）
+requirements-dev.txt   # 开发 / 测试 / 审计依赖（不打包进 exe）
 .env.example           # 配置模板（复制为 .env 后填写）
 build_windows.bat      # Windows 一键打包脚本
-dist/                  # 已编译的 exe
+dist/                  # 已编译的 exe（已在 .gitignore 中忽略）
+.github/               # CI、Issue / PR 模板、Dependabot
+README.md              # 本文件
+CONTRIBUTING.md        # 贡献指南
+SECURITY.md            # 安全策略
+CHANGELOG.md           # 变更记录
 LICENSE                # MIT 许可证
 ```
 
 ## 安全与隐私
 
+### 权限模型（先看这一节）
+
+- `/v1/*`（OpenAI 兼容接口）：需要 `Authorization: Bearer <API_ACCESS_TOKEN>`。**未设置该变量时 `/v1/*` 一律返回 `503`**，即“默认关闭”。
+- `/api/*`（网页界面调用的 `/api/transcribe`、`/api/recalibrate`、`/api/summarize`、`/api/generatenote`）：**没有任何鉴权**，也没有 Cookie / 会话校验。
+  也就是说，**谁能连上这个端口，谁就能调用它们**，从而消耗你配置的上游 API 配额（= 你的钱）并读回该次调用的文本。
+
+### 默认监听地址
+
+- 服务**默认只监听 `127.0.0.1`（回环）**，只有本机能访问，局域网与公网都连不上。这个默认值配合下面的 `/api/*` 无鉴权事实，把「谁能连上端口谁就能花你的钱」的暴露面降到最小。
+- 确需从手机／其他机器访问：把 `.env` 里的 `HOST` 改为 `0.0.0.0`（或某个具体网卡地址）并重启。直接用 IP 访问会被 `/api/*` 的跨站守卫放行；若通过**域名**访问，还需把域名写入 `ALLOWED_ORIGIN_HOSTS`（逗号分隔），否则 `POST /api/*` 会返回 403。此时启动横幅会额外打印 `提示: 当前监听所有网卡，局域网内其他机器可访问页面`，请务必同时：
+  1. 把服务放在**反向代理（Nginx / Caddy 等）之后**，由代理做 TLS 与访问控制；
+  2. 设置 `API_ACCESS_TOKEN` 保护 `/v1/*`；
+  3. 代理回源端口不可被客户端直连，必要时再开 `TRUST_PROXY`（见上表）。
+- 只想本机使用：保持默认 `HOST=127.0.0.1` 即可，无需任何额外配置。
+
+### 已有的缓解措施
+
+- **限流**：`/api/*` 按固定窗口限流，每个来源每分钟最多 `RATE_LIMIT_PER_MINUTE`（默认 `60`）次，超限返回 `429` 并带 `Retry-After`（前端据此显示倒计时并冷却）；设为 `0` 关闭限流（不建议）。
+- **限流 key 不可伪造**：来源地址默认取 **TCP 对端地址**，**不信任 `X-Forwarded-For`**（`TRUST_PROXY` 默认关闭）。否则任何客户端随手伪造该头就能把限流键换成任意值，等同于绕开限流。
+- **跨站 Origin 拦截**：来自非允许来源的跨站请求返回 `403`，用于挡住「你浏览的恶意网页偷偷跨站 `POST` 到 `127.0.0.1:5000/api/*`」这类攻击。
+- **安全响应头**：所有响应统一附加 `X-Content-Type-Options`、`X-Frame-Options`、`Referrer-Policy` 等。
+- **前端渲染**：服务端文本一律走 `textContent`，不使用 `innerHTML`。
+
+> 这些缓解**不等于鉴权**：限流只提高滥用成本，`Origin` 拦截挡不住非浏览器客户端（`curl`、脚本、局域网内的其他程序）。
+> 因此**只应在可信网络中使用**，不要把端口映射到公网。
+
+### 数据流向
+
 - API Key 只保存在你本机的 `.env` 中，仓库已通过 `.gitignore` 忽略 `.env`。
-- 音频和文本只会发送到你配置的 API 地址。
-- 本地服务监听 `0.0.0.0`，同一局域网内设备可能访问到该端口；请勿将其直接暴露到公网。如需对外提供 OpenAI 兼容接口，请设置 `API_ACCESS_TOKEN` 并放在可信网络后使用。
+- 音频和文本只会发送到你配置的 API 地址（默认是硅基流动），不会上传到其他任何地方。
+
+### 漏洞报告
+
+- **不要**开公开 issue。请通过 GitHub Security Advisory 私密上报，支持的版本范围、响应时限与已知未修风险见 [SECURITY.md](SECURITY.md)。
 
 ## 与上游同步
 
 本仓库会跟随上游 [siliconflow-speech-to-text](https://github.com/Qianxia666/siliconflow-speech-to-text) 更新功能代码，并重新打包 `dist/SiliconflowSTT.exe`。
+
+## 变更记录与贡献
+
+| 文档 | 内容 |
+| --- | --- |
+| [CHANGELOG.md](CHANGELOG.md) | 版本变更记录，遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) + [SemVer](https://semver.org/lang/zh-CN/)；含当前未完成项（`Planned`） |
+| [CONTRIBUTING.md](CONTRIBUTING.md) | 本地开发环境、提交前四条自查、代码风格硬约束、PR 要求 |
+| [SECURITY.md](SECURITY.md) | 支持的版本范围、漏洞报告渠道（GitHub Security Advisory）、部署威胁模型、已知未修风险 |
+| [LICENSE](LICENSE) | MIT 许可证 |
+| [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) | Contributor Covenant 2.1 中文正文，含本项目越界行为清单（公开 API Key、他人音频与转录文本）与报告 / 执行流程 |
+
+- 发现 bug / 想加功能：请先开 Issue，附版本、复现步骤、期望行为与实际行为。
+- 提 PR 前请把 [开发者指南](#开发者指南) 里的四条自查跑完，并把真实输出贴进 PR 描述。
+- 安全问题**不要**开公开 issue，请按 [SECURITY.md](SECURITY.md) 私密上报。
 
 ## 许可证
 

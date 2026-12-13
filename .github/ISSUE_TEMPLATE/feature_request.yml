@@ -1,0 +1,74 @@
+name: 功能建议
+description: 为「Windows 版声稿」提出新功能或改进建议
+title: "[Feature] "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        本项目的定位是**离线可跑的 Windows 个人转录工具**（双击 `dist/SiliconflowSTT.exe` 即用，
+        也可源码运行 Flask）。因此「多租户、账号体系、云端计费、多人协作」这类需求大概率不会接受；
+        而转录 / 校准 / 摘要 / 笔记流水线、分块策略、配置项、打包体积与启动体验的改进是欢迎的。
+        界面类建议请顺带说明**键盘能否完成同样操作**、移动端窄屏是否可读。
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: 建议涉及的模块
+      options:
+        - 音频上传与转录
+        - 校准与摘要
+        - 笔记
+        - 结果下载与清空
+        - 防重复提交与冷却（429 / Retry-After）
+        - 配置与环境变量（.env）
+        - 打包与启动（exe / waitress / build_windows.bat）
+        - 界面、响应式与可访问性
+        - 文档（README / CONTRIBUTING / CHANGELOG）
+        - 其他
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: 现在的问题是什么
+      description: 描述使用场景与卡点，不用先给方案。
+    validations:
+      required: true
+
+  - type: textarea
+    id: solution
+    attributes:
+      label: 期望的做法
+      description: 如果你有具体实现思路（新增配置项名、接口字段、界面位置），写在这里。
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: 已考虑过的替代方案
+      description: 为什么现有配置项或用法解决不了，需要新增能力。
+    validations:
+      required: false
+
+  - type: textarea
+    id: impact
+    attributes:
+      label: 影响面
+      description: 是否会改变已有 `.env` 配置、API 行为或界面结构；是否需要同步改 README 与 CHANGELOG。
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: confirmations
+    attributes:
+      label: 提交前确认
+      options:
+        - label: 我确认这不是安全漏洞（漏洞请走私密 Advisory，见 SECURITY.md）。
+          required: true
+        - label: 我已在现有 issue 里搜过，没有重复建议。
+          required: true
+        - label: 我理解本项目是个人自用工具，多租户 / 账号体系类需求不在范围内。
+          required: true

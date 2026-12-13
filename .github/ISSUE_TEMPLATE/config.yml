@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 安全漏洞（请勿公开披露）
+    url: "https://github.com/Qianxia666/siliconflow-speech-to-text-windows/security/advisories/new"
+    about: 按 SECURITY.md 的流程提交私有 Advisory；公开 issue 里不要披露未修复的漏洞。
+  - name: 安装、启动与打包问题
+    url: "https://github.com/Qianxia666/siliconflow-speech-to-text-windows/blob/main/README.md"
+    about: 下载 exe、源码运行、设置 .env、build_windows.bat 打包的完整步骤都在 README。
+  - name: 本地开发与自查命令
+    url: "https://github.com/Qianxia666/siliconflow-speech-to-text-windows/blob/main/CONTRIBUTING.md"
+    about: pytest / ruff / compileall / pip_audit / node 契约测试的统一口径在这里，提 PR 前请逐条跑过。

@@ -1,4 +1,8 @@
+import hashlib
 import hmac
+import ipaddress
+import logging
+import math
 import os
 import re
 import sys
@@ -6,11 +10,20 @@ import threading
 import time
 import webbrowser
 from concurrent.futures import ThreadPoolExecutor
+from typing import NamedTuple
 from urllib.parse import urlparse
 
 import requests
 from flask import Flask, Response, jsonify, render_template, request
 from waitress import serve
+
+LOGGER = logging.getLogger("s2t")
+
+# 上游错误详情回传给客户端时的最大长度，避免把整段上游报文/键信息带出去。
+MAX_ERROR_DETAIL_CHARS = 200
+# 2xx 判定边界（上游兼容性判断在多处复用）。
+HTTP_SUCCESS_MIN = 200
+HTTP_SUCCESS_MAX = 299
 
 
 def _is_frozen():
@@ -37,7 +50,7 @@ def _load_dotenv(path):
     if not os.path.isfile(path):
         return
     try:
-        with open(path, "r", encoding="utf-8-sig") as handle:
+        with open(path, encoding="utf-8-sig") as handle:
             for raw_line in handle:
                 line = raw_line.strip()
                 if not line or line.startswith("#") or "=" not in line:
@@ -51,8 +64,17 @@ def _load_dotenv(path):
                     value = value[1:-1]
                 if key and key not in os.environ:
                     os.environ[key] = value
+    except UnicodeDecodeError as exc:
+        # Windows 记事本「另存为 ANSI」会把 .env 写成 GBK，此时 utf-8-sig 解码
+        # 会抛 UnicodeDecodeError（不是 OSError）。这里必须吞掉：本函数在导入期
+        # 执行，异常冒泡会让整个应用起不来，用户只看到一段 traceback。
+        LOGGER.warning(
+            "配置文件 %s 不是 UTF-8 编码（%s），已忽略该文件。请用 UTF-8 重新保存。",
+            path,
+            exc.reason,
+        )
     except OSError as exc:
-        print(f"警告: 读取配置文件 {path} 失败: {exc}")
+        LOGGER.warning("读取配置文件 %s 失败: %s", path, exc)
 
 
 # Windows 打包版：优先读取 exe 同目录下的 .env，方便双击运行时配置 API Key。
@@ -69,27 +91,43 @@ REPOSITORY_URL = "https://github.com/Qianxia666/siliconflow-speech-to-text"
 
 
 def _positive_int_env(name, default, minimum=1, maximum=None):
+    """Read a bounded integer environment variable, falling back to a default.
+
+    Anything unusable (missing, blank, non-numeric, out of range) yields the
+    default so a bad .env never produces an unbootable service.
+    """
     raw_value = os.environ.get(name)
     if raw_value is None:
+        return default
+    raw_value = raw_value.strip()
+    if not raw_value:
+        LOGGER.warning("环境变量 %s 为空，已使用默认值 %s。", name, default)
         return default
     try:
         value = int(raw_value)
     except ValueError:
-        print(f"警告: 环境变量 {name} 必须是整数，已使用默认值 {default}。")
+        LOGGER.warning("环境变量 %s 必须是整数，已使用默认值 %s。", name, default)
         return default
     if value < minimum or (maximum is not None and value > maximum):
-        print(f"警告: 环境变量 {name} 超出允许范围，已使用默认值 {default}。")
+        LOGGER.warning(
+            "环境变量 %s=%s 超出允许范围 [%s, %s]，已使用默认值 %s。",
+            name,
+            value,
+            minimum,
+            maximum if maximum is not None else "∞",
+            default,
+        )
         return default
     return value
 
 
 def _text_env(name, default=None):
-    """Read a text environment variable without treating whitespace as a value."""
+    """Read a text environment variable; blank/whitespace values use the default."""
     raw_value = os.environ.get(name)
     if raw_value is None:
         return default
     value = raw_value.strip()
-    return value or None
+    return value or default
 
 
 # --- 服务配置 ---
@@ -124,15 +162,43 @@ MAX_TEXT_CHARS = _positive_int_env("MAX_TEXT_CHARS", 250000, 1000, 5000000)
 MULTIPART_OVERHEAD_BYTES = 1024 * 1024
 SERVER_PORT = _positive_int_env("PORT", 5000, 1, 65535)
 
+# --- 前端请求契约 ---
+# 前端的等待上限必须覆盖后端整条重试链，否则会出现「后端还在重试、前端已放弃」的
+# 假失败。后端最坏耗时 ≈ 单次上游超时 × 重试次数 + 退避与网络余量（60s 常数项）；
+# 前端不再自带魔法数字，改为读取本值下发的 app_config.request_timeout_ms。
+FRONTEND_REQUEST_TIMEOUT_MS = (API_TIMEOUT_SECONDS * RETRY_ATTEMPTS + 60) * 1000
+
+# --- 暴露面防护配置（/api/* 无鉴权，需要限流 + 跨站来源拦截）---
+# 监听地址：默认只绑回环 127.0.0.1（/api/* 无鉴权，默认不对局域网开放）；需外部访问须显式设 HOST。
+HOST = _text_env("HOST", "127.0.0.1")
+# 每客户端固定窗口限流；0 表示关闭（供离线/高并发自建场景使用）。
+RATE_LIMIT_PER_MINUTE = _positive_int_env("RATE_LIMIT_PER_MINUTE", 60, 0, 100000)
+RATE_LIMIT_WINDOW_SECONDS = 60
+# 计数器 key 注册表上限，防止伪造来源头把内存撑爆。
+RATE_LIMIT_MAX_TRACKED_KEYS = 10000
+# 是否信任反向代理写回的 X-Forwarded-For。默认关闭：只有部署在自己可控的反代
+# （Nginx/Caddy 等）之后才置为 1/true/yes，否则客户端可以随手伪造该头，把限流
+# 键换成任意值从而完全绕过限流。
+TRUST_PROXY = (_text_env("TRUST_PROXY") or "").strip().lower() in {"1", "true", "yes"}
+
 app.config["MAX_CONTENT_LENGTH"] = MAX_UPLOAD_BYTES + MULTIPART_OVERHEAD_BYTES
 
 # --- OpenAI 兼容 API 配置 ---
 API_ACCESS_TOKEN = _text_env("API_ACCESS_TOKEN")
 MODEL_CALIBRATE = "s2t-calibrated"
 MODEL_SUMMARIZE = "s2t-summarized"
+SUPPORTED_MODELS = (MODEL_CALIBRATE, MODEL_SUMMARIZE)
+SUPPORTED_RESPONSE_FORMATS = ("json", "text", "verbose_json")
 MODEL_CREATED_AT = int(time.time())
 
 RETRYABLE_STATUS_CODES = {408, 425, 429, 500, 502, 503, 504}
+# 上游明确归类为「调用方请求有问题」的状态码，优先透传给调用方而不是一律 502。
+UPSTREAM_CLIENT_ERROR_CODES = {400, 413, 415, 422}
+
+
+def _is_success_status(status_code):
+    """Single source of truth for the 2xx check used across upstream calls."""
+    return HTTP_SUCCESS_MIN <= status_code <= HTTP_SUCCESS_MAX
 
 
 class ServiceError(Exception):
@@ -141,6 +207,173 @@ class ServiceError(Exception):
     def __init__(self, message, status_code=502):
         super().__init__(message)
         self.status_code = status_code
+
+
+# --- /api/* 暴露面防护 ---
+class FixedWindowRateLimiter:
+    """Fixed-window request counter keyed by client identity.
+
+    The app serves requests from a waitress thread pool and from
+    ``ThreadPoolExecutor`` workers, so the counter state is guarded by a
+    ``threading.Lock``: a bare dict would lose increments on read-modify-write
+    races. The key registry is bounded (``max_keys``) and expired buckets are
+    pruned first, so spoofed ``X-Forwarded-For`` values cannot grow memory
+    without bound.
+    """
+
+    def __init__(
+        self,
+        limit,
+        window_seconds=RATE_LIMIT_WINDOW_SECONDS,
+        max_keys=RATE_LIMIT_MAX_TRACKED_KEYS,
+        clock=time.monotonic,
+    ):
+        self.limit = limit
+        self.window_seconds = window_seconds
+        self.max_keys = max_keys
+        self._clock = clock
+        self._buckets = {}
+        self._lock = threading.Lock()
+
+    def check(self, key):
+        """Count one hit for ``key``.
+
+        Returns ``None`` when the request is allowed, otherwise the number of
+        seconds the caller should wait before retrying.
+        """
+        now = self._clock()
+        with self._lock:
+            if len(self._buckets) >= self.max_keys:
+                self._prune_expired_locked(now)
+                if len(self._buckets) >= self.max_keys:
+                    self._evict_oldest_locked()
+
+            window_start, count = self._buckets.get(key, (now, 0))
+            if now - window_start >= self.window_seconds:
+                window_start, count = now, 0
+            count += 1
+            self._buckets[key] = (window_start, count)
+            if count <= self.limit:
+                return None
+            remaining = window_start + self.window_seconds - now
+            return max(1, math.ceil(remaining))
+
+    def reset(self):
+        """Drop all counters (used by tests)."""
+        with self._lock:
+            self._buckets.clear()
+
+    @property
+    def tracked_key_count(self):
+        with self._lock:
+            return len(self._buckets)
+
+    def _prune_expired_locked(self, now):
+        self._buckets = {
+            key: bucket
+            for key, bucket in self._buckets.items()
+            if now - bucket[0] < self.window_seconds
+        }
+
+    def _evict_oldest_locked(self):
+        # ``max_keys<=0`` 时剪枝后字典可能仍为空，min({}) 会抛 ValueError，
+        # 而限流器异常会让每个 /api 请求都变成 500。宁可少驱逐也不能崩。
+        if not self._buckets:
+            return
+        oldest_key = min(self._buckets, key=lambda key: self._buckets[key][0])
+        del self._buckets[oldest_key]
+
+
+API_RATE_LIMITER = FixedWindowRateLimiter(RATE_LIMIT_PER_MINUTE)
+
+# 允许从浏览器跨站之外发起的本机来源；0.0.0.0/:: 属于通配监听地址，不是可用主机名。
+_WILDCARD_LISTEN_HOSTS = {"0.0.0.0", "::", "*"}
+_LOOPBACK_ORIGIN_HOSTS = {"127.0.0.1", "localhost", "::1"}
+
+
+def _trusted_origin_hosts():
+    """Hosts allowed to POST to ``/api/*`` from a browser.
+
+    Loopback, the configured ``HOST``, and any host listed in
+    ``ALLOWED_ORIGIN_HOSTS`` (comma separated).
+
+    When ``HOST`` is a wildcard (0.0.0.0/::), a request host is trusted only if
+    it is an IP literal: LAN access by IP keeps working, while a DNS-rebinding
+    page (which always presents a domain name) is still rejected.
+    """
+    hosts = set(_LOOPBACK_ORIGIN_HOSTS)
+    for host in (_text_env("ALLOWED_ORIGIN_HOSTS") or "").split(","):
+        host = host.strip().strip("[]").lower()
+        if host:
+            hosts.add(host)
+    listen_host = (HOST or "").strip().strip("[]").lower()
+    if listen_host and listen_host not in _WILDCARD_LISTEN_HOSTS:
+        hosts.add(listen_host)
+        return hosts
+    request_host = _origin_host(f"//{request.host or ''}")
+    if request_host:
+        try:
+            ipaddress.ip_address(request_host)
+        except ValueError:
+            pass
+        else:
+            hosts.add(request_host)
+    return hosts
+
+
+def _origin_host(origin):
+    """Best-effort host extraction from an ``Origin`` header; never raises."""
+    try:
+        parsed = urlparse(origin)
+    except ValueError:
+        return None
+    return parsed.hostname.lower() if parsed.hostname else None
+
+
+def _is_cross_site_origin(origin):
+    """True when ``Origin`` names a host this service does not serve.
+
+    A missing ``Origin`` (curl, scripts, same-origin GET) is not cross-site.
+    ``Origin: null`` (file://, sandboxed iframe) cannot be attributed to a
+    trusted page and is therefore treated as cross-site.
+    """
+    if not origin:
+        return False
+    host = _origin_host(origin)
+    if host is None:
+        return True
+    return host not in _trusted_origin_hosts()
+
+
+def _client_key():
+    """Rate-limit key for the current request.
+
+    ``TRUST_PROXY`` off (default): only the socket peer address is used. The
+    ``X-Forwarded-For`` / ``X-Real-IP`` headers are ignored entirely, because a
+    client can invent them and would otherwise mint a fresh limiter key on
+    every request.
+
+    ``TRUST_PROXY`` on: the *right-most* ``X-Forwarded-For`` hop is used. It is
+    the hop appended by the nearest proxy we control; the left-most hop is
+    whatever the caller claimed. Blank/absent values fall back to the peer.
+    """
+    if TRUST_PROXY:
+        forwarded_for = request.headers.get("X-Forwarded-For", "")
+        hops = [hop.strip() for hop in forwarded_for.split(",") if hop.strip()]
+        if hops:
+            return hops[-1]
+    return request.remote_addr or "unknown"
+
+
+def _client_key_fingerprint(client_key):
+    """Stable, non-reversible tag for a rate-limit key.
+
+    Rate-limit warnings end up in shared logs and bug reports, so the raw
+    client address must not be written there; a short digest still lets an
+    operator correlate repeated offenders.
+    """
+    digest = hashlib.sha256(client_key.encode("utf-8", "surrogatepass"))
+    return digest.hexdigest()[:12]
 
 
 # --- Prompts ---
@@ -290,12 +523,34 @@ PROMPT_GENERATE_NOTES = """
 
 
 # --- 辅助函数 ---
+_SECRET_PLACEHOLDER = "***"
+# 常见厂商密钥前缀（sk-…）：即使未配置到环境变量，也不允许被原样回显。
+_API_KEY_PATTERN = re.compile(r"\bsk-[A-Za-z0-9_\-]{6,}")
+
+
+def _redact_secrets(text):
+    """Mask configured credentials and key-shaped tokens before echoing text."""
+    if not text:
+        return text
+    redacted = str(text)
+    for secret in (S2T_API_KEY, OPT_API_KEY, API_ACCESS_TOKEN):
+        if secret and len(secret) >= 6:
+            redacted = redacted.replace(secret, _SECRET_PLACEHOLDER)
+    return _API_KEY_PATTERN.sub(f"sk-{_SECRET_PLACEHOLDER}", redacted)
+
+
+def _truncate_detail(value):
+    """Trim and redact upstream error detail so responses never carry credentials."""
+    text = value or "上游服务未提供错误详情"
+    return _redact_secrets(str(text))[:MAX_ERROR_DETAIL_CHARS]
+
+
 def _extract_api_error_message(response):
     """Extract a short error message from JSON or text upstream responses."""
     try:
         error_detail = response.json()
     except (ValueError, TypeError):
-        return (getattr(response, "text", "") or "上游服务未提供错误详情")[:200]
+        return _truncate_detail(getattr(response, "text", ""))
 
     if isinstance(error_detail, dict):
         error_value = error_detail.get("error")
@@ -311,8 +566,16 @@ def _extract_api_error_message(response):
             api_err_msg or error_detail.get("message") or error_detail.get("detail")
         )
         if api_err_msg:
-            return str(api_err_msg)[:200]
-    return (getattr(response, "text", "") or "上游服务未提供错误详情")[:200]
+            return _truncate_detail(api_err_msg)
+    return _truncate_detail(getattr(response, "text", ""))
+
+
+def _openai_error(message, status=400, error_type="invalid_request_error", code=None):
+    """Build an OpenAI-compatible error response so all API errors look the same."""
+    error = {"message": message, "type": error_type}
+    if code:
+        error["code"] = code
+    return jsonify({"error": error}), status
 
 
 def _is_valid_http_url(value):
@@ -340,6 +603,28 @@ def _opt_configuration_error(model, feature_name):
     if not missing:
         return None
     return f"{feature_name}服务配置不完整: {', '.join(missing)}"
+
+
+def _s2t_configured():
+    """True when the transcription upstream has every value it needs.
+
+    Single source of truth for ``/`` and ``/healthz``: the page banner and the
+    liveness probe must never disagree about S2T availability.
+    """
+    return bool(S2T_API_KEY and S2T_MODEL and _is_valid_http_url(S2T_API_URL))
+
+
+def _feature_configuration_flags():
+    """Per-feature availability for the OPT-backed pipeline, keyed by feature.
+
+    ``/`` renders these as ``data-*-configured`` attributes and ``/healthz``
+    reports them as JSON; both used to recompute the same three checks.
+    """
+    return {
+        "calibration": _opt_configuration_error(CALIBRATION_MODEL, "校准") is None,
+        "summary": _opt_configuration_error(SUMMARY_MODEL, "摘要") is None,
+        "notes": _opt_configuration_error(NOTES_MODEL, "笔记生成") is None,
+    }
 
 
 def _extract_chat_content(data):
@@ -383,7 +668,7 @@ def _uploaded_file_size(audio_file):
         stream.seek(current_position)
         moved = False
         return size
-    except (AttributeError, OSError, ValueError):
+    except (AttributeError, OSError, ValueError, TypeError):
         # A partially seekable stream can fail while restoring its original
         # position. Never knowingly leave it at EOF: uploads typically begin
         # at position 0, which is a safer recovery point when restoration fails.
@@ -397,7 +682,7 @@ def _uploaded_file_size(audio_file):
                 try:
                     stream.seek(position)
                     break
-                except (AttributeError, OSError, ValueError):
+                except (AttributeError, OSError, ValueError, TypeError):
                     continue
         return None
 
@@ -416,8 +701,22 @@ def _retry_delay(attempt):
     return RETRY_BACKOFF_SECONDS * (attempt + 1)
 
 
+def _parse_chat_content(response):
+    """Parse an OpenAI-compatible chat response body; never raise on bad JSON."""
+    try:
+        return _extract_chat_content(response.json())
+    except (ValueError, TypeError) as exc:
+        LOGGER.warning("上游返回的 JSON 无法解析: %s", type(exc).__name__)
+        return ""
+
+
 def _request_chat_completion(messages, model, temperature, operation):
-    """Call an OpenAI-compatible endpoint with bounded retries and safe parsing."""
+    """Call an OpenAI-compatible endpoint with bounded retries and safe parsing.
+
+    Returns ``{"status": "success", "content": str}`` or
+    ``{"status": "error", "message": str}`` — never raises, so a single failing
+    chunk cannot abort an otherwise healthy batch.
+    """
     payload = {"model": model, "messages": messages, "temperature": temperature}
     headers = {
         "Authorization": f"Bearer {OPT_API_KEY}",
@@ -433,24 +732,23 @@ def _request_chat_completion(messages, model, temperature, operation):
                 json=payload,
                 timeout=API_TIMEOUT_SECONDS,
             )
-            if 200 <= response.status_code < 300:
-                try:
-                    content = _extract_chat_content(response.json())
-                except (ValueError, TypeError):
-                    content = ""
-                if content:
-                    return {"status": "success", "content": content}
-                error_message = f"{operation}API返回空内容或格式无效"
-            else:
-                error_message = f"API错误 {response.status_code}: {_extract_api_error_message(response)}"
-                if response.status_code not in RETRYABLE_STATUS_CODES:
-                    return {"status": "error", "message": error_message}
         except requests.exceptions.Timeout:
             error_message = "请求超时"
         except requests.exceptions.RequestException as exc:
             error_message = f"网络连接错误: {type(exc).__name__}"
-        except Exception as exc:
-            error_message = f"未知错误: {type(exc).__name__}"
+        else:
+            if _is_success_status(response.status_code):
+                content = _parse_chat_content(response)
+                if content:
+                    return {"status": "success", "content": content}
+                error_message = f"{operation}API返回空内容或格式无效"
+            else:
+                error_message = (
+                    f"API错误 {response.status_code}: "
+                    f"{_extract_api_error_message(response)}"
+                )
+                if response.status_code not in RETRYABLE_STATUS_CODES:
+                    return {"status": "error", "message": error_message}
 
         if attempt == RETRY_ATTEMPTS - 1:
             return {"status": "error", "message": error_message}
@@ -467,16 +765,35 @@ def _request_text_transformation(text, system_prompt, model, temperature, operat
     return _request_chat_completion(messages, model, temperature, operation)
 
 
+def _safe_apply(function, item):
+    """Run one unit of work, converting an unexpected crash into an error result.
+
+    Batch callers expect ``{"status": ...}`` dictionaries; letting one item raise
+    would discard the results of every sibling item.
+    """
+    try:
+        return function(item)
+    except ServiceError as exc:
+        return {"status": "error", "message": str(exc)}
+    # 单块崩溃必须降级为错误结果，否则会丢掉同批其它块已成功的结果。
+    except Exception as exc:
+        LOGGER.exception("并发任务执行失败")
+        return {"status": "error", "message": f"处理失败: {type(exc).__name__}"}
+
+
 def _map_with_bounded_workers(function, items):
     """Map work in-order while avoiding unnecessary thread pools for tiny jobs."""
     items = list(items)
     if not items:
         return []
     if len(items) == 1:
-        return [function(items[0])]
+        return [_safe_apply(function, items[0])]
     worker_count = min(MAX_CONCURRENT_WORKERS, len(items))
-    with ThreadPoolExecutor(max_workers=worker_count) as executor:
-        return list(executor.map(function, items))
+    with ThreadPoolExecutor(
+        max_workers=worker_count, thread_name_prefix="s2t-worker"
+    ) as executor:
+        # executor.map 保序返回，因此分片结果不会乱序。
+        return list(executor.map(lambda item: _safe_apply(function, item), items))
 
 
 def _reduce_text_fragments(
@@ -501,7 +818,7 @@ def _reduce_text_fragments(
             if batch.strip()
         ]
 
-        def reduce_batch(batch):
+        def reduce_batch(batch, level=level):
             return _request_text_transformation(
                 batch,
                 system_prompt,
@@ -588,7 +905,11 @@ def _get_last_sentence(text):
 
 
 def _optimize_chunk_with_retry(chunk_data):
-    text_chunk = chunk_data["text"]
+    if not isinstance(chunk_data, dict):
+        return {"status": "error", "message": "校准任务格式无效"}
+    text_chunk = chunk_data.get("text")
+    if not isinstance(text_chunk, str):
+        return {"status": "error", "message": "校准任务缺少文本内容"}
     # Preserve separator-only chunks exactly instead of sending meaningless
     # whitespace to an upstream model that may reject or erase it.
     if not text_chunk.strip():
@@ -606,31 +927,47 @@ def _optimize_chunk_with_retry(chunk_data):
     return _request_chat_completion(messages, CALIBRATION_MODEL, 0.1, "校准")
 
 
+class OptimizationOutcome(NamedTuple):
+    """Result of the calibration stage, keeping the failure reason structured."""
+
+    text: str
+    message: str
+    is_calibrated: bool
+    skipped: bool = False
+
+
 def _perform_text_optimization(raw_text_to_optimize):
+    """Calibrate transcript text, degrading to the raw text on any failure."""
     if not isinstance(raw_text_to_optimize, str) or not raw_text_to_optimize.strip():
-        return "", "校准失败 (待校准文本为空)", False
+        return OptimizationOutcome("", "校准失败 (待校准文本为空)", is_calibrated=False)
     if len(raw_text_to_optimize) > MAX_TEXT_CHARS:
-        return (
+        return OptimizationOutcome(
             raw_text_to_optimize,
             f"校准已跳过 (文本超过 {MAX_TEXT_CHARS} 个字符)",
-            False,
+            is_calibrated=False,
+            skipped=True,
         )
 
     config_error = _opt_configuration_error(CALIBRATION_MODEL, "校准")
     if config_error:
         opt_status_message = f"校准已跳过 ({config_error})"
-        print(f"OPT API 配置不完整，跳过文本优化。原因: {opt_status_message}")
-        return raw_text_to_optimize, opt_status_message, False
+        LOGGER.info("OPT API 配置不完整，跳过文本优化。原因: %s", opt_status_message)
+        return OptimizationOutcome(
+            raw_text_to_optimize, opt_status_message, is_calibrated=False, skipped=True
+        )
 
     if len(raw_text_to_optimize) <= CHUNK_PROCESSING_THRESHOLD:
-        print("文本较短，直接进行单次校准...")
+        LOGGER.info("文本较短，直接进行单次校准...")
         result = _optimize_chunk_with_retry({"text": raw_text_to_optimize})
         if result["status"] == "success":
-            return result["content"], "校准成功！", True
-        else:
-            return raw_text_to_optimize, f"校准失败 ({result['message']})", False
+            return OptimizationOutcome(result["content"], "校准成功！", is_calibrated=True)
+        return OptimizationOutcome(
+            raw_text_to_optimize, f"校准失败 ({result['message']})", is_calibrated=False
+        )
 
-    print(f"文本过长({len(raw_text_to_optimize)}字)，启动分块并发校准...")
+    LOGGER.info(
+        "文本过长(%s字)，启动分块并发校准...", len(raw_text_to_optimize)
+    )
     chunks = _split_text_intelligently(
         raw_text_to_optimize, chunk_size=CHUNK_TARGET_SIZE
     )
@@ -644,24 +981,21 @@ def _perform_text_optimization(raw_text_to_optimize):
     failed_chunks = [res for res in processed_results if res["status"] == "error"]
     if failed_chunks:
         first_error_message = failed_chunks[0]["message"]
-        print(
-            f"校准过程中有块处理失败，回退到原始文本。失败原因: {first_error_message}"
+        LOGGER.warning(
+            "校准过程中有块处理失败，回退到原始文本。失败原因: %s", first_error_message
         )
-        return raw_text_to_optimize, f"校准失败 ({first_error_message})", False
-    else:
-        full_optimized_text = "".join([res["content"] for res in processed_results])
-        print("所有块均已成功校准并合并。")
-        return full_optimized_text, "校准成功！", True
+        return OptimizationOutcome(
+            raw_text_to_optimize, f"校准失败 ({first_error_message})", is_calibrated=False
+        )
+
+    full_optimized_text = "".join([res["content"] for res in processed_results])
+    LOGGER.info("所有块均已成功校准并合并。")
+    return OptimizationOutcome(full_optimized_text, "校准成功！", is_calibrated=True)
 
 
 # 要点提取逻辑函数
 def _summarize_chunk_with_retry(text_chunk):
-    """
-    使用PROMPT_SUMMARY_MAP prompt
-    对每个文本块提取关键信息点
-    输出格式：无序列表(bullet points)
-    重试机制：失败时重试最多3次
-    """
+    """Map a single chunk into bullet points, retrying per RETRY_ATTEMPTS."""
     return _request_text_transformation(
         text_chunk, PROMPT_SUMMARY_MAP, SUMMARY_MODEL, 0.1, "摘要Map阶段"
     )
@@ -681,7 +1015,7 @@ def _perform_summarization(text_to_summarize):
     if config_error:
         return {"status": "error", "message": config_error, "status_code": 503}
 
-    print("开始总结任务: Map 阶段 - 并发提取要点...")
+    LOGGER.info("开始总结任务: Map 阶段 - 并发提取要点...")
     # Step 1: 智能文本分块（_split_text_intelligently()）
     chunks = [
         chunk
@@ -706,7 +1040,7 @@ def _perform_summarization(text_to_summarize):
             "message": f"提取要点失败 ({first_error})",
             "status_code": 502,
         }
-    print("Map 阶段成功。开始 Reduce 阶段 - 整合生成最终摘要...")
+    LOGGER.info("Map 阶段成功。开始 Reduce 阶段 - 整合生成最终摘要...")
     # Step 3: Reduce阶段 - 分层整合最终摘要，避免归并内容再次超过上下文限制
     reduce_result = _reduce_text_fragments(
         [res["content"] for res in map_results],
@@ -747,7 +1081,7 @@ def _perform_notes_generation(text_to_process):
     if config_error:
         return {"status": "error", "message": config_error, "status_code": 503}
 
-    print(f"开始生成笔记，文本长度: {len(text_to_process)} 字符")
+    LOGGER.info("开始生成笔记，文本长度: %s 字符", len(text_to_process))
 
     chunks = [
         chunk
@@ -756,6 +1090,12 @@ def _perform_notes_generation(text_to_process):
         )
         if chunk.strip()
     ]
+    if not chunks:
+        return {
+            "status": "error",
+            "message": "待处理文本为空或分割失败",
+            "status_code": 400,
+        }
 
     def generate_chunk(text_chunk):
         wrapped_text = f"<待处理文本>\n{text_chunk.strip()}\n</待处理文本>"
@@ -815,7 +1155,7 @@ def _transcribe_audio_file(audio_file):
     stream = audio_file.stream
     try:
         initial_position = stream.tell()
-    except (AttributeError, OSError, ValueError):
+    except (AttributeError, OSError, ValueError, TypeError):
         initial_position = None
 
     response = None
@@ -827,7 +1167,7 @@ def _transcribe_audio_file(audio_file):
         if initial_position is not None:
             try:
                 stream.seek(initial_position)
-            except (AttributeError, OSError, ValueError):
+            except (AttributeError, OSError, ValueError, TypeError):
                 initial_position = None
                 if attempt > 0:
                     break
@@ -850,7 +1190,7 @@ def _transcribe_audio_file(audio_file):
             )
             last_cause = exc
         else:
-            if 200 <= response.status_code < 300:
+            if _is_success_status(response.status_code):
                 break
             if response.status_code not in RETRYABLE_STATUS_CODES:
                 break
@@ -864,11 +1204,18 @@ def _transcribe_audio_file(audio_file):
         if last_exception is not None:
             raise last_exception from last_cause
         raise ServiceError("语音转录服务请求失败", 502)
-    if not 200 <= response.status_code < 300:
+    if not _is_success_status(response.status_code):
         details = _extract_api_error_message(response)
-        raise ServiceError(
-            f"语音转录服务返回错误 {response.status_code}: {details}", 502
-        )
+        upstream_status = response.status_code
+        if upstream_status in UPSTREAM_CLIENT_ERROR_CODES:
+            # 上游判定是音频本身的问题（损坏/格式不支持/过大）：透传 4xx
+            # 比一律 502 更能让调用方知道该改请求而不是重试。
+            client_status = 413 if upstream_status == 413 else 400
+            raise ServiceError(
+                f"语音转录服务拒绝了该音频文件 ({upstream_status}): {details}",
+                client_status,
+            )
+        raise ServiceError(f"语音转录服务返回错误 {upstream_status}: {details}", 502)
 
     try:
         data = response.json()
@@ -899,6 +1246,13 @@ def index():
         summary_configured=summary_configured,
         notes_configured=notes_configured,
         repository_url=REPOSITORY_URL,
+        app_config={
+            "request_timeout_ms": FRONTEND_REQUEST_TIMEOUT_MS,
+            "max_upload_mb": MAX_UPLOAD_MB,
+            "max_text_chars": MAX_TEXT_CHARS,
+            "rate_limit_per_minute": RATE_LIMIT_PER_MINUTE,
+            "rate_limit_window_seconds": RATE_LIMIT_WINDOW_SECONDS,
+        },
     )
 
 
@@ -967,38 +1321,85 @@ def add_security_headers(response):
 def check_openai_auth():
     if request.path.startswith("/v1/"):
         if not API_ACCESS_TOKEN:
-            print("警告: API被调用，但环境变量 API_ACCESS_TOKEN 未设置。拒绝访问。")
-            return jsonify(
-                {
-                    "error": {
-                        "message": "API access is not configured on the server.",
-                        "type": "server_error",
-                    }
-                }
-            ), 503
+            LOGGER.warning(
+                "API 被调用，但环境变量 API_ACCESS_TOKEN 未设置，已拒绝访问。"
+            )
+            return _openai_error(
+                "API access is not configured on the server.",
+                503,
+                "server_error",
+            )
         auth_header = request.headers.get("Authorization", "")
         scheme, separator, token = auth_header.partition(" ")
         if not separator or scheme.lower() != "bearer" or not token.strip():
-            return jsonify(
-                {
-                    "error": {
-                        "message": "Authorization header is missing or invalid.",
-                        "type": "invalid_request_error",
-                    }
-                }
-            ), 401
+            return _openai_error(
+                "Authorization header is missing or invalid.", 401
+            )
         if not hmac.compare_digest(
             token.strip().encode("utf-8", "surrogatepass"),
             API_ACCESS_TOKEN.encode("utf-8", "surrogatepass"),
         ):
-            return jsonify(
-                {
-                    "error": {
-                        "message": "Incorrect API key provided.",
-                        "type": "invalid_request_error",
-                    }
-                }
-            ), 401
+            LOGGER.warning("/v1 请求使用了无效的 API token")
+            return _openai_error("Incorrect API key provided.", 401)
+    return None
+
+
+def _api_error(message, status_code, headers=None):
+    """Build a JSON error response for the unauthenticated ``/api/*`` surface.
+
+    Keeps the ``{"error": ...}`` envelope and status/header wiring in one place
+    instead of mutating a ``jsonify`` result at each call site.
+    """
+    response = jsonify({"error": message})
+    response.status_code = status_code
+    for key, value in (headers or {}).items():
+        response.headers[key] = value
+    return response
+
+
+@app.before_request
+def guard_api_surface():
+    """Rate-limit and cross-site guard the unauthenticated ``/api/*`` surface.
+
+    ``/api/*`` is only called by the bundled web UI and carries no token auth,
+    so without this guard any web page open in the user's browser could POST
+    here and spend the user's upstream API quota. ``/v1/*`` keeps relying on
+    ``API_ACCESS_TOKEN`` instead.
+    """
+    if not request.path.startswith("/api/"):
+        return None
+
+    if request.method == "POST":
+        origin = request.headers.get("Origin")
+        if _is_cross_site_origin(origin):
+            LOGGER.warning(
+                "已拦截跨站 %s %s 请求（Origin=%s）",
+                request.method,
+                request.path,
+                origin,
+            )
+            return _api_error(
+                "跨站请求已被拒绝：/api/ 仅允许本机页面调用。", 403
+            )
+
+    if RATE_LIMIT_PER_MINUTE <= 0:
+        return None
+
+    client_key = _client_key()
+    retry_after = API_RATE_LIMITER.check(client_key)
+    if retry_after is None:
+        return None
+
+    LOGGER.warning(
+        "客户端指纹 %s 触发 /api/ 限流（上限 %s 次/分钟）",
+        _client_key_fingerprint(client_key),
+        RATE_LIMIT_PER_MINUTE,
+    )
+    return _api_error(
+        f"请求过于频繁，请在 {retry_after} 秒后重试。",
+        429,
+        {"Retry-After": str(retry_after)},
+    )
 
 
 @app.route("/v1/models", methods=["GET"])
@@ -1027,34 +1428,26 @@ def list_models():
 @app.route("/v1/audio/transcriptions", methods=["POST"])
 def openai_audio_transcriptions():
     if "file" not in request.files:
-        return jsonify(
-            {
-                "error": {
-                    "message": "No audio file was provided.",
-                    "type": "invalid_request_error",
-                }
-            }
-        ), 400
+        return _openai_error("No audio file was provided.", 400)
     audio_file = request.files["file"]
     model_requested = request.form.get("model")
     response_format = request.form.get("response_format") or "json"
-    if response_format not in {"json", "text", "verbose_json"}:
-        return jsonify(
-            {
-                "error": {
-                    "message": (
-                        f"Response format '{response_format}' is not supported. "
-                        "Use 'json', 'text', or 'verbose_json'."
-                    ),
-                    "type": "invalid_request_error",
-                }
-            }
-        ), 400
-    if not model_requested or model_requested not in [MODEL_CALIBRATE, MODEL_SUMMARIZE]:
-        message = f"Model '{model_requested}' is not supported. Use '{MODEL_CALIBRATE}' or '{MODEL_SUMMARIZE}'."
-        return jsonify(
-            {"error": {"message": message, "type": "invalid_request_error"}}
-        ), 400
+    if response_format not in SUPPORTED_RESPONSE_FORMATS:
+        return _openai_error(
+            (
+                f"Response format '{response_format}' is not supported. "
+                f"Use one of: {', '.join(SUPPORTED_RESPONSE_FORMATS)}."
+            ),
+            400,
+        )
+    supported_models = " or ".join(f"'{name}'" for name in SUPPORTED_MODELS)
+    if not model_requested:
+        return _openai_error(f"No model was provided. Use {supported_models}.", 400)
+    if model_requested not in SUPPORTED_MODELS:
+        return _openai_error(
+            f"Model '{model_requested}' is not supported. Use {supported_models}.",
+            400,
+        )
 
     try:
         raw_transcription = _transcribe_audio_file(audio_file)
@@ -1075,8 +1468,8 @@ def openai_audio_transcriptions():
             }
         ), exc.status_code
 
-    calibrated_text, opt_message, is_calibrated = _perform_text_optimization(
-        raw_transcription
+    calibrated_text, opt_message, is_calibrated, _opt_skipped = (
+        _perform_text_optimization(raw_transcription)
     )
     final_response = {"text": calibrated_text if is_calibrated else raw_transcription}
 
@@ -1122,37 +1515,33 @@ def openai_audio_transcriptions():
 # =============================================================
 @app.route("/api/transcribe", methods=["POST"])
 def transcribe_and_optimize_audio():
-    print("\n--- [Transcribe] 请求开始 ---")
+    LOGGER.info("转写请求开始")
     audio_file = request.files.get("audio_file")
     if not audio_file:
-        print("[Transcribe] 错误: 请求中缺少音频文件。")
+        LOGGER.warning("转写请求缺少音频文件")
         return jsonify({"error": "缺少上传的音频文件"}), 400
 
     try:
-        print(f"[Transcribe] 正在调用 S2T API: {S2T_API_URL}")
-        start_time = time.time()
+        start_time = time.perf_counter()
         raw_transcription = _transcribe_audio_file(audio_file)
-        end_time = time.time()
-        print(f"[Transcribe] S2T API 响应完毕. 耗时: {end_time - start_time:.2f} 秒.")
-        print("[Transcribe] S2T 文本获取成功.")
+        elapsed = time.perf_counter() - start_time
+        LOGGER.info("S2T 文本获取成功，耗时 %.2f 秒", elapsed)
     except ServiceError as exc:
-        print(f"[Transcribe] 错误: {exc}")
+        LOGGER.warning("转写失败: %s", exc)
         return jsonify({"error": str(exc)}), exc.status_code
 
-    print("[Transcribe] 正在调用文本优化...")
-    final_transcription, opt_message, is_calibrated = _perform_text_optimization(
-        raw_transcription
+    final_transcription, opt_message, is_calibrated, opt_skipped = (
+        _perform_text_optimization(raw_transcription)
     )
-    print(f"[Transcribe] 文本优化完成. 状态: {opt_message}")
+    LOGGER.info("文本优化完成: %s", opt_message)
 
     if is_calibrated:
         final_status_message = "转录完成，校准成功！"
-    elif opt_message.startswith("校准已跳过"):
+    elif opt_skipped:
         final_status_message = f"转录完成（{opt_message}）"
     else:
         final_status_message = f"转录完成，但{opt_message}"
 
-    print("[Transcribe] 请求处理完毕，正在返回结果。")
     return jsonify(
         {
             "status": "success",
@@ -1173,7 +1562,7 @@ def recalibrate_text():
         raw_text = _validate_text(data.get("raw_transcription"), "需要重新校准的文本")
     except ServiceError as exc:
         return jsonify({"error": str(exc)}), exc.status_code
-    calibrated_text, calibration_status_msg, calibration_success = (
+    calibrated_text, calibration_status_msg, calibration_success, _opt_skipped = (
         _perform_text_optimization(raw_text)
     )
     return jsonify(
@@ -1212,7 +1601,7 @@ def generate_notes():
     except ServiceError as exc:
         return jsonify({"error": str(exc)}), exc.status_code
 
-    print(f"收到笔记生成请求，文本长度: {len(text)} 字符")
+    LOGGER.info("收到笔记生成请求，文本长度: %s 字符", len(text))
 
     result = _perform_notes_generation(text)
     if result["status"] == "success":
@@ -1293,62 +1682,123 @@ def api_internal_error(_error):
 
 
 # --- 主程序启动入口 ---
-if __name__ == "__main__":
-    # 启动时进行配置检查
-    print("--- S2T 配置检查 ---")
-    if not S2T_API_KEY:
-        print("警告: 环境变量 S2T_API_KEY 未设置。")
-    if not _is_valid_http_url(S2T_API_URL):
-        print(f"警告: 环境变量 S2T_API_URL 格式不正确: {S2T_API_URL}。")
+class _StartupLogHandler(logging.Handler):
+    """按级别把启动日志写到「当前」stdout / stderr。
 
-    print("\n--- OPT 配置检查 ---")
+    不用 ``logging.StreamHandler``：它在构造时就把 ``sys.stdout`` 存进实例属性，
+    而测试会用 ``capsys`` 在用例开始后替换 ``sys.stdout`` —— 构造时抓到的旧流会把
+    输出写进进程真实 stdout，用例读到空串。每次 emit 重新取流可以避开这个陷阱，
+    也顺带解决「启动段重复执行后 handler 指向已关闭流」的问题。
+    """
+
+    def __init__(self, level, stream_name):
+        super().__init__(level)
+        self._stream_name = stream_name
+
+    def emit(self, record):
+        stream = getattr(sys, self._stream_name)
+        stream.write(self.format(record) + "\n")
+        stream.flush()
+
+
+def _configure_startup_logging():
+    """装配启动段日志：信息写 stdout、告警/提示写 stderr（沿用原有双通道约定）。
+
+    只在 ``__main__`` 里调用 —— 被当作 WSGI 模块 import 时不碰宿主应用的 logging 配置。
+    """
+    formatter = logging.Formatter("%(message)s")
+    info_handler = _StartupLogHandler(logging.DEBUG, "stdout")
+    # handler 级别的语义是「>=」：WARNING 也会命中 INFO handler，必须显式过滤，否则告警双写
+    info_handler.addFilter(lambda record: record.levelno < logging.WARNING)
+    info_handler.setFormatter(formatter)
+    warning_handler = _StartupLogHandler(logging.WARNING, "stderr")
+    warning_handler.setFormatter(formatter)
+    # 重复执行启动段（runpy / 回归用例）时先清掉上一轮 handler，避免同一条消息打印两次
+    for handler in list(LOGGER.handlers):
+        LOGGER.removeHandler(handler)
+        handler.close()
+    LOGGER.addHandler(info_handler)
+    LOGGER.addHandler(warning_handler)
+    if LOGGER.getEffectiveLevel() > logging.INFO:
+        # 根 logger 默认 WARNING 会把 LOGGER.info 整个吞掉；只降到 INFO，不放开 DEBUG
+        LOGGER.setLevel(logging.INFO)
+
+
+if __name__ == "__main__":
+    _configure_startup_logging()
+
+    # 启动时进行配置检查
+    LOGGER.info("--- S2T 配置检查 ---")
+    if not S2T_API_KEY:
+        LOGGER.warning("警告: 环境变量 S2T_API_KEY 未设置。")
+    if not _is_valid_http_url(S2T_API_URL):
+        LOGGER.warning("警告: 环境变量 S2T_API_URL 格式不正确: %s。", S2T_API_URL)
+
+    LOGGER.info("\n--- OPT 配置检查 ---")
     dedicated_models_configured = any((CALIBRATION_MODEL, SUMMARY_MODEL, NOTES_MODEL))
     opt_configured_for_check = bool(
         OPT_API_KEY or OPT_MODEL or dedicated_models_configured
     )
     if opt_configured_for_check:
         if not OPT_API_KEY:
-            print("警告: 环境变量 OPT_API_KEY 未设置。文本优化功能将无法使用。")
+            LOGGER.warning("警告: 环境变量 OPT_API_KEY 未设置。文本优化功能将无法使用。")
         if not _is_valid_http_url(OPT_API_URL):
-            print(f"警告: 环境变量 OPT_API_URL ({OPT_API_URL}) 无效或格式不正确。")
+            LOGGER.warning("警告: 环境变量 OPT_API_URL (%s) 无效或格式不正确。", OPT_API_URL)
         if OPT_API_KEY and not OPT_MODEL and not dedicated_models_configured:
-            print("警告: 已设置 OPT_API_KEY 但未设置任何文本处理模型。")
+            LOGGER.warning("警告: 已设置 OPT_API_KEY 但未设置任何文本处理模型。")
 
         # 检查各功能的专用模型配置
-        print("\n--- 功能专用模型配置检查 ---")
+        LOGGER.info("\n--- 功能专用模型配置检查 ---")
         calibration_custom = _text_env("CALIBRATION_MODEL") is not None
         summary_custom = _text_env("SUMMARY_MODEL") is not None
         notes_custom = _text_env("NOTES_MODEL") is not None
 
         if calibration_custom:
-            print(f"✓ 校准功能使用专用模型: {CALIBRATION_MODEL}")
+            LOGGER.info("✓ 校准功能使用专用模型: %s", CALIBRATION_MODEL)
         else:
-            print(f"✓ 校准功能使用默认模型: {CALIBRATION_MODEL} (来自OPT_MODEL)")
+            LOGGER.info("✓ 校准功能使用默认模型: %s (来自OPT_MODEL)", CALIBRATION_MODEL)
 
         if summary_custom:
-            print(f"✓ 摘要功能使用专用模型: {SUMMARY_MODEL}")
+            LOGGER.info("✓ 摘要功能使用专用模型: %s", SUMMARY_MODEL)
         else:
-            print(f"✓ 摘要功能使用默认模型: {SUMMARY_MODEL} (来自OPT_MODEL)")
+            LOGGER.info("✓ 摘要功能使用默认模型: %s (来自OPT_MODEL)", SUMMARY_MODEL)
 
         if notes_custom:
-            print(f"✓ 笔记功能使用专用模型: {NOTES_MODEL}")
+            LOGGER.info("✓ 笔记功能使用专用模型: %s", NOTES_MODEL)
         else:
-            print(f"✓ 笔记功能使用默认模型: {NOTES_MODEL} (来自OPT_MODEL)")
+            LOGGER.info("✓ 笔记功能使用默认模型: %s (来自OPT_MODEL)", NOTES_MODEL)
     else:
-        print("提示: OPT服务未配置，校准、总结和笔记生成功能将不可用。")
+        LOGGER.warning("提示: OPT服务未配置，校准、总结和笔记生成功能将不可用。")
 
-    print("\n--- API 封装功能检查 ---")
+    LOGGER.info("\n--- API 封装功能检查 ---")
     if not API_ACCESS_TOKEN:
-        print(
+        LOGGER.warning(
             "警告: 环境变量 API_ACCESS_TOKEN 未设置或为空。API封装功能将无法通过认证。"
         )
     else:
-        print("API封装功能已启用。")
+        LOGGER.info("API封装功能已启用。")
 
-    print("\n--------------------\n")
-    print(f"服务器正在启动，监听 http://0.0.0.0:{SERVER_PORT}")
+    LOGGER.info("\n--------------------\n")
+    display_host = f"[{HOST}]" if ":" in HOST else HOST
+    LOGGER.info("服务器正在启动，监听 http://%s:%s", display_host, SERVER_PORT)
+    rate_limit_text = (
+        f"{RATE_LIMIT_PER_MINUTE} 次/分钟" if RATE_LIMIT_PER_MINUTE > 0 else "已关闭"
+    )
+    LOGGER.warning(
+        "警告: /api/ 接口无鉴权，仅允许本机页面调用；"
+        "已启用跨站来源拦截与每客户端限流（%s）。",
+        rate_limit_text,
+    )
+    if HOST in _WILDCARD_LISTEN_HOSTS:
+        LOGGER.warning(
+            "提示: 当前监听所有网卡，局域网内其他机器可访问页面；"
+            "如需公网暴露请置于反向代理之后并配置 API_ACCESS_TOKEN。"
+        )
     local_url = f"http://127.0.0.1:{SERVER_PORT}"
     if os.environ.get("S2T_NO_BROWSER") != "1":
-        print(f"正在打开浏览器: {local_url}")
-        threading.Timer(1.5, lambda: webbrowser.open(local_url)).start()
-    serve(app, host="0.0.0.0", port=SERVER_PORT)
+        LOGGER.info("正在打开浏览器: %s", local_url)
+        browser_timer = threading.Timer(1.5, lambda: webbrowser.open(local_url))
+        # 守护线程：用户关掉控制台时进程可以立即退出，不被定时器拖住。
+        browser_timer.daemon = True
+        browser_timer.start()
+    serve(app, host=HOST, port=SERVER_PORT)

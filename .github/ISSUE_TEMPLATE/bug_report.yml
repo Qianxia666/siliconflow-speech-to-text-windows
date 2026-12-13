@@ -1,0 +1,108 @@
+name: 缺陷报告
+description: 报告「Windows 版声稿」(siliconflow-speech-to-text-windows) 的功能异常
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        > 开 issue 前请先确认三件事：
+        > 1. 这**不是安全漏洞**。漏洞请按 [SECURITY.md](https://github.com/Qianxia666/siliconflow-speech-to-text-windows/blob/main/SECURITY.md) 走私密 Advisory，不要开公开 issue。
+        > 2. 贴出的日志与 `.env` 里**没有** `sk-` 开头的 SiliconFlow API Key，也没有他人的音频、转录文本或个人笔记。
+        > 3. 已翻过 [CHANGELOG](https://github.com/Qianxia666/siliconflow-speech-to-text-windows/blob/main/CHANGELOG.md)，确认不是已修复项。
+
+  - type: dropdown
+    id: deploy_mode
+    attributes:
+      label: 运行方式
+      description: 发行版双击 exe，还是源码运行，直接决定排查路径。
+      options:
+        - 发行版可执行文件 dist/SiliconflowSTT.exe
+        - 源码运行（python app.py）
+        - 源码运行 + waitress 后台服务（build_windows.bat 产物）
+        - 其他（请在「补充说明」里写明）
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: 版本或提交
+      description: 发行版请写 exe 版本号或构建日期；源码运行请贴 git rev-parse --short HEAD（无 git 就写下载日期）。
+      placeholder: v1.2.0 / 2026-12-01 / 3f2a9c1
+    validations:
+      required: true
+
+  - type: input
+    id: environment
+    attributes:
+      label: 环境
+      description: Windows 版本 + 浏览器名称与版本 + Python 版本（源码运行时）。
+      placeholder: Windows 11 23H2 / Edge 131 / Python 3.11.2
+    validations:
+      required: true
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: 受影响模块
+      options:
+        - 音频上传与转录
+        - 校准与摘要
+        - 笔记
+        - 结果下载与清空
+        - 防重复提交与冷却（429 / Retry-After）
+        - 配置与环境变量（.env）
+        - 打包与启动（exe / waitress / build_windows.bat）
+        - 界面与可访问性（键盘操作、对比度、移动端布局）
+        - 其他
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+      description: 请写成别人能照着做的序号步骤，不要只写「点了不生效」。
+      value: |
+        1.
+        2.
+        3.
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: 期望结果
+    validations:
+      required: true
+
+  - type: textarea
+    id: actual
+    attributes:
+      label: 实际结果
+      description: 有报错文案请原样贴出，不要改写关键词。
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: 日志与截图
+      description: 控制台输出（已删除 API Key）、浏览器 Console 报错、或截图。可只贴关键几行。
+      render: text
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: confirmations
+    attributes:
+      label: 提交前确认
+      options:
+        - label: 我确认贴出的内容里没有 API Key、他人的音频或转录文本。
+          required: true
+        - label: 我确认这不是安全漏洞（漏洞请走私密 Advisory，见 SECURITY.md）。
+          required: true
+        - label: 我已按 CONTRIBUTING.md 的自查命令试过，问题仍能复现。
+          required: true
