@@ -12,7 +12,7 @@
 #
 # 同样保留下界 + 上界，理由见 requirements.txt 顶部说明。
 -r requirements.txt
-pytest>=8.3,<10
+pytest>=9.2.0,<10
 ruff>=0.9,<1
 pip-audit>=2.7,<3
 # 构建/打包工具链也算供应链：setuptools < 84.1 存在 7 条已知漏洞
