@@ -13,10 +13,10 @@
 
 ### Added
 
-- **测试套件扩至 186 个用例**（`tests/` 共 11 个文件：`conftest.py` + 10 个测试模块）。
+- **测试套件扩至 252 个用例**（`tests/` 共 17 个文件：`conftest.py` + 16 个测试模块，含历轮审计回归）。
   新增 `test_frontend_contract.py`（`app_config` 字段齐全、`request_timeout_ms` 覆盖整条重试链且为整数毫秒、
   模板确实把配置传给前端）；`test_rate_limit.py` 增补「伪造 `X-Forwarded-For` 换不出新键 / `TRUST_PROXY` 开关语义」；
-  `test_health.py:62-63` 断言安全响应头。实测：`pytest -q` → **186 passed in 1.83s**。
+  `test_health.py:62-63` 断言安全响应头。实测：`pytest -q` → **252 passed**。
 - 新增环境变量 **`TRUST_PROXY`**（`app.py:181`，默认空 = 关闭）：是否信任反向代理写回的 `X-Forwarded-For`。
   关闭时限流按 TCP 对端地址计数；仅当服务置于自己可控的反向代理之后、且回源端口不可被客户端直连时，
   才置为 `1` / `true` / `yes`。
@@ -34,7 +34,7 @@
   降低长文本输入时的计时抖动；代理对（emoji）计数行为不变（自测样例见 `:195`）。
 - **README**：配置表补 `TRUST_PROXY` 行；删除「`.env.example` 未收录 `HOST` / `RATE_LIMIT_PER_MINUTE`」的临时说明，
   三项现已全部随示例文件提供；「安全与隐私」补「限流 key 默认不信任 `X-Forwarded-For`」；
-  基线表与目录结构的用例数由旧值 157 校正为实测的 186（`pytest -q` 实测输出见本节 Added 首条）。
+  基线表与目录结构的用例数改为当前实测值 252（`pytest -q` 实测输出见本节 Added 首条）。
 
 ### Fixed
 

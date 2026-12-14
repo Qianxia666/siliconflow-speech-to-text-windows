@@ -754,7 +754,7 @@ def _openai_error(
     return response, status
 
 
-def _escape_log_text(value, limit: int | None = None):
+def _escape_log_text(value, limit=None):
     """Escape client/upstream text before it reaches stderr.
 
     CR/LF alone is not enough: ESC/VT/FF can drive ANSI sequences (or fake a
@@ -1828,7 +1828,7 @@ def limit_json_request_body():
 
     The view-level ``MAX_TEXT_CHARS`` check only runs after the body is parsed,
     so this per-request cap rejects oversized payloads first. A JSON-escaped
-    code point costs at most 8 bytes (``\\uXXXX`` plus surrogate pairs), and the
+    code point costs at most 12 bytes (``\\uXXXX`` plus surrogate pairs), and the
     slack covers the field name/braces around the text. The operator's global
     ``MAX_CONTENT_LENGTH`` still wins when it is the stricter of the two.
     """

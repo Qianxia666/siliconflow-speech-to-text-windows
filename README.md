@@ -256,7 +256,7 @@ static/style.css          样式
 static/script.js          前端逻辑（上传、取消、视图切换、复制、429 冷却）
 static/favicon.svg        图标
 tests/conftest.py         pytest 公共夹具
-tests/test_*.py           10 个测试模块（鉴权、分块、配置、前端契约、健康检查、JS 契约守卫、限流、启动横幅、文本流水线、转写）
+tests/test_*.py           16 个测试模块（鉴权、分块、配置、前端契约、健康检查、JS 契约守卫、限流、启动横幅、文本流水线、转写及历轮审计回归）
 tests/js/                 Node 契约测试（cooldown_state、script_contract）与基准脚本
 requirements.txt          运行时依赖（带上下界）
 requirements-dev.txt      pytest / ruff / pip-audit 等（含 -r requirements.txt）
@@ -326,7 +326,7 @@ py -3 -m venv .venv
 node tests/js/cooldown_state.test.mjs
 ```
 
-当前快照的本地实测：`pytest -q` → 189 passed（Node 可用时包含前端契约用例；无 Node 时该用例跳过），`node tests/js/cooldown_state.test.mjs` → 5/5，`node tests/js/script_contract.test.mjs` → 17/17。
+当前快照的本地实测：`pytest -q` → 252 passed（Node 可用时包含前端契约用例；无 Node 时该用例跳过），`node tests/js/cooldown_state.test.mjs` → 5/5，`node tests/js/script_contract.test.mjs` → 17/17。
 
 CI 定义在 `.github/workflows/ci.yml`，在 Ubuntu 上执行 ruff、pytest + Node 契约测试与 pip-audit，不产出 exe；Windows 可执行文件需在 Windows 上用 `build_windows.bat` 构建。代码风格与 PR 要求见 [CONTRIBUTING.md](CONTRIBUTING.md)，版本变更见 [CHANGELOG.md](CHANGELOG.md)。
 
@@ -577,7 +577,7 @@ static/style.css          Styles
 static/script.js          Frontend logic (upload, cancel, view switching, copy, 429 cooldown)
 static/favicon.svg        Icon
 tests/conftest.py         Shared pytest fixtures
-tests/test_*.py           Ten test modules (auth, chunking, config, frontend contract, health, JS contract, rate limit, banner, pipeline, transcription)
+tests/test_*.py           Sixteen test modules (auth, chunking, config, frontend contract, health, JS contract, rate limit, banner, pipeline, transcription, and per-round audit regressions)
 tests/js/                 Node contract tests (cooldown_state, script_contract) and a benchmark
 requirements.txt          Runtime dependencies with lower and upper bounds
 requirements-dev.txt      pytest / ruff / pip-audit and friends (includes -r requirements.txt)
@@ -647,6 +647,6 @@ py -3 -m venv .venv
 node tests/js/cooldown_state.test.mjs
 ```
 
-Measured on the current snapshot: `pytest -q` reports 189 passed (the frontend contract test is included when Node is available and skipped otherwise), `node tests/js/cooldown_state.test.mjs` passes 5/5, and `node tests/js/script_contract.test.mjs` passes 17/17.
+Measured on the current snapshot: `pytest -q` reports 252 passed (the frontend contract test is included when Node is available and skipped otherwise), `node tests/js/cooldown_state.test.mjs` passes 5/5, and `node tests/js/script_contract.test.mjs` passes 17/17.
 
 CI lives in `.github/workflows/ci.yml` and runs ruff, pytest with the Node contract tests, and pip-audit on Ubuntu; it does not produce an exe. Build the Windows binary with `build_windows.bat` on Windows. Style rules and PR requirements are in [CONTRIBUTING.md](CONTRIBUTING.md); changes are tracked in [CHANGELOG.md](CHANGELOG.md).

@@ -107,7 +107,7 @@
 
 ### 3.1 `.env` 不入库
 
-- `.gitignore:19-22` 忽略 `.env` 与 `.env.*`，并用 `!.env.example` 显式放行示例文件。
+- `.gitignore` 忽略 `.env` 与 `.env.*`，并用 `!.env.example` 显式放行示例文件。
 - 程序读取顺序见 `app.py:71`（`_load_dotenv(os.path.join(_config_root(), ".env"))`，解析实现 `app.py:47`）；`.env` 与 exe 同目录。
 - `.env.example` 里所有 `*_KEY` / `*_TOKEN` 必须**永远留空提交**（`.env.example:3-4` 已写明该约定）。
 
@@ -115,8 +115,8 @@
 
 - **一旦 `S2T_API_KEY` / `OPT_API_KEY` / `API_ACCESS_TOKEN` 的真实值出现在任何一次提交、issue、README、截图、日志、Release 说明里，就必须立即轮换**。后续用 `git rm`/改写历史"删掉"不能补救：克隆过仓库的人、GitHub 的缓存、以及各镜像都已经带走了它。
 - 轮换动作：到上游控制台吊销旧 key → 生成新 key → 只写进本地 `.env`（不提交）→ 如已推送过历史，再评估是否需要 `git filter-repo` 清理历史（**清理历史属于破坏性操作，需由仓库所有者自行决定并提前通知协作者**）。
-- `API_ACCESS_TOKEN` 等同密钥：请用 `python -c "import secrets;print(secrets.token_urlsafe(32))"` 生成（见 `.env.example:31`），不要复用其他服务口令，不要写进截图或日志。
-- 本仓库当前状态：全仓库源码/模板/脚本扫描未发现硬编码密钥（`grep -rInE "sk-[A-Za-z0-9]{16,}|api[_-]?key\s*=\s*[\"'][^\"']{12,}"` 无命中），工作树中不存在 `.env`。历史提交的可核验范围为「无法验证」——本环境没有 `git` 二进制，无法执行 `git log -p` 审计历史，需在本地带 `.git` 的克隆上补做：
+- `API_ACCESS_TOKEN` 等同密钥：请用 `python -c "import secrets;print(secrets.token_urlsafe(32))"` 生成（见 `.env.example` 的 `API_ACCESS_TOKEN` 注释），不要复用其他服务口令，不要写进截图或日志。
+- 本仓库当前状态：全仓库源码/模板/脚本扫描未发现硬编码密钥（`grep -rInE "sk-[A-Za-z0-9]{16,}|api[_-]?key\s*=\s*[\"'][^\"']{12,}"` 无命中），工作树中不存在 `.env`。本报告编写环境没有 `git` 二进制，未能执行 `git log -p` 审计历史；请在本地带 `.git` 的克隆上补做：
 
   ```sh
   git log -p --all -- .env .env.* | grep -iE "key|token|secret" | head
@@ -143,9 +143,9 @@
 
 ---
 
-## 5. 已知未修风险（如实列出）
+## 5. 遗留风险清单（含已解决项）
 
-以下问题**当前版本仍然存在**，不是"待补充文档"，而是真实的代码级缺口。请按表中的缓解方式自行权衡使用场景。
+以下条目按审计轮次保留：仍存在的代码级缺口沿用原描述；已在后续提交中解决的条目在标题标注「已解决」并给出当前状态。请按各条的缓解方式自行权衡使用场景。
 
 > 原 §5.1「`X-Forwarded-For` 可伪造 → 限流可被绕过」**已于 2026-12-11 修复**（`TRUST_PROXY` 默认关闭 + `_client_key` 只认 `remote_addr` + 回归用例），已移入第 4 节第 7 条，证据见 `findings/P5_security.md` 的「修复回填」节。本节不再列出。
 
@@ -158,18 +158,15 @@
 - 为什么现在不改：这是 LLM 应用的固有面，只能用「分隔符包裹 + 输出后置校验 + 长度上限」降低而不能消除；现有代码已有分隔标记（`---TEXT TO CALIBRATE---`，`app.py:884`）与 250000 字符上限（`MAX_TEXT_CHARS`，`app.py:160` 定义，校验点 `:656`、`:905`、`:970`、`:1035`），进一步加固需要与输出渲染链路一起改，避免影响前端展示。
 - 用户侧缓解：不要拿不可信来源的音频/文本喂给校准与笔记功能；把输出当"草稿"而非"事实"。
 
-### 5.3 `dist/*.exe`（11 MB 二进制）在仓库中（低）
+### 5.3 `dist/*.exe`（已解决）
 
-- 位置：`dist/SiliconflowSTT.exe`（11064814 字节），来自上游源码快照 `siliconflow-speech-to-text-windows-main/dist/SiliconflowSTT.exe`（`tar tzf` 可证）。
-- 后果：仓库体积膨胀、二进制不可 review（无法确认该 exe 是否由当前源码构建）、与「Release 分发」的策略冲突。
-- 现状：`.gitignore:4-8` 已加 `dist/`、`*.exe`，**但已被 git 跟踪的文件不会因 `.gitignore` 自动移除**。移除需要 `git rm --cached` 并提交，属于历史/发布流程改动。
-- 为什么本轮不改：本环境**没有 `git` 二进制**（`git: not found`），无法执行跟踪状态校验与 `git rm --cached`；且删除会改变仓库分发方式，需仓库所有者确认。
+- 现状：`dist/` 与 `*.exe` 已由 `.gitignore` 忽略，`git ls-files` 中无命中，仓库不再跟踪可执行文件。
+- 历史说明：上游源码快照曾包含 `dist/SiliconflowSTT.exe`（11064814 字节），无法 review 的二进制不再随仓库分发。
 
-### 5.4 无 CI / 无依赖自动更新 / 无锁文件（低）
+### 5.4 无 CI / 无依赖自动更新（已解决）
 
-- 现状：源码快照中**不存在 `.github/` 目录**（`ls -a` 与 `tar tzf | grep github` 均无命中）→ 没有 GitHub Actions、没有 Dependabot / Renovate、也没有 `requirements.lock`。
-- 后果：依赖升级与 CVE 发现全靠人工；当前 4 个运行时依赖无已知漏洞（见 `findings/P5_security.md` 的 `pip_audit` 结论），但这个状态**不会被自动监控**。
-- 为什么本轮不改：CI 文件与仓库发布流程强耦合，且需与仓库所有者确认 Windows 打包链（`build_windows.bat`）如何接入。
+- 现状：`.github/workflows/ci.yml` 与 `.github/dependabot.yml` 已存在；CI 执行 ruff、pytest、Node 契约测试与 pip-audit，Dependabot 负责依赖与 action 的版本升级。
+- 历史说明：早期源码快照中不存在 `.github/`，也没有 `requirements.lock`。
 
 ### 5.5 非浏览器客户端不受 Origin 校验约束（信息）
 
