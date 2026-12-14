@@ -1528,14 +1528,19 @@ def _transcribe_audio_file(audio_file):
     if not isinstance(transcription, str) or not transcription.strip():
         raise ServiceError("语音转录服务未能识别出有效文本", 502)
     duration = data.get("duration") if isinstance(data, dict) else None
-    if (
-        isinstance(duration, bool)
-        or not isinstance(duration, (int, float))
-        or not math.isfinite(duration)
-        or duration < 0
-    ):
+    if isinstance(duration, bool) or not isinstance(duration, (int, float)):
         duration = 0.0
-    return TranscriptionOutcome(transcription.strip(), float(duration))
+    else:
+        # json.loads 会把 1e400 之类的数字解析成任意精度 int，
+        # math.isfinite / float() 对超出 float 范围的整数抛 OverflowError。
+        try:
+            duration = float(duration)
+        except (OverflowError, ValueError):
+            duration = 0.0
+        else:
+            if not math.isfinite(duration) or duration < 0:
+                duration = 0.0
+    return TranscriptionOutcome(transcription.strip(), duration)
 
 
 # =============================================================
@@ -1875,7 +1880,10 @@ def openai_audio_transcriptions():
             }
 
     if response_format == "text":
-        return Response(final_response["text"], mimetype="text/plain")
+        # 上游 JSON 里的孤立代理字符（"\ud800"）在 Response 编码阶段会抛
+        # UnicodeEncodeError；JSON 路径由 jsonify 转义，text 路径需先清洗。
+        text = final_response["text"].encode("utf-8", "replace").decode("utf-8")
+        return Response(text, mimetype="text/plain")
     if response_format == "verbose_json":
         # 补齐 OpenAI Whisper verbose_json 的最小字段集，客户端不必再判空。
         # 上游未返回时长时用 0；本服务不做分段，segments 固定为空数组。

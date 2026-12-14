@@ -15,6 +15,7 @@ Design rules:
 import importlib
 import io
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -48,7 +49,21 @@ APP_ENV_KEYS = (
     "HOST",
     "RATE_LIMIT_PER_MINUTE",
     "TRUST_PROXY",
+    "S2T_NO_BROWSER",
 )
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _clear_host_only_env() -> None:
+    """Clear host pollution that ``load_app`` must not wipe mid-test.
+
+    ``ALLOWED_ORIGIN_HOSTS`` tests set the variable *before* calling
+    ``load_app``; deleting it inside the loader would erase their setup. Clear
+    it once per session instead, so a developer's exported value cannot skew
+    the origin-whitelist assertions.
+    """
+    os.environ.pop("ALLOWED_ORIGIN_HOSTS", None)
+
 
 ACCESS_TOKEN = "test-access-token"
 AUTH_HEADERS = {"Authorization": f"Bearer {ACCESS_TOKEN}"}

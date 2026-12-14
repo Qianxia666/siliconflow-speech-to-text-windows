@@ -166,6 +166,40 @@ def test_verbose_json_reports_upstream_duration(load_app, fake_upstream):
     assert response.get_json()["duration"] == 12.5
 
 
+def test_huge_integer_duration_is_normalised_to_zero(load_app, fake_upstream):
+    """上游 duration 超出 float 范围时不得抛 OverflowError 变成 500。"""
+    module = load_app()
+    fake_upstream(
+        module,
+        transcribe=FakeResponse(200, {"text": RAW_TRANSCRIPTION, "duration": 10**400}),
+    )
+
+    response = _post_v1(
+        module, module.app.test_client(), response_format="verbose_json"
+    )
+
+    assert response.status_code == 200
+    assert response.get_json()["duration"] == 0.0
+
+
+def test_text_format_sanitises_lone_surrogates(load_app, fake_upstream):
+    """text 响应编码孤立代理字符时不得抛 UnicodeEncodeError。"""
+    module = load_app(OPT_API_KEY=None)
+    surrogate_body = json.dumps({"text": "hi\ud800there"})
+    fake_upstream(
+        module,
+        transcribe=FakeResponse(
+            200, payload={"text": "hi\ud800there"}, text=surrogate_body
+        ),
+    )
+
+    response = _post_v1(module, module.app.test_client(), response_format="text")
+
+    assert response.status_code == 200
+    assert "hi" in response.get_data(as_text=True)
+    assert "there" in response.get_data(as_text=True)
+
+
 def test_summarize_model_returns_summary(load_app, fake_upstream):
     module = load_app()
 
