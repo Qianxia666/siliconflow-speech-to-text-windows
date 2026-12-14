@@ -305,7 +305,15 @@ def test_port_owned_by_this_service_reuses_the_running_instance(startup, monkeyp
     monkeypatch.setattr(
         requests,
         "get",
-        lambda *_args, **_kwargs: _FakeHealthResponse(200, {"status": "ok"}),
+        lambda *_args, **_kwargs: _FakeHealthResponse(
+            200,
+            {
+                "status": "ok",
+                "s2t_configured": True,
+                "optimization_configured": False,
+                "max_upload_mb": 100,
+            },
+        ),
     )
 
     probes, captured = startup(PORT="5098")

@@ -939,6 +939,12 @@ class _BoundedResponse:
 
     @property
     def text(self):
+        # 优先 UTF-8：requests 对缺少 charset 的 text/* 会给出 ISO-8859-1，
+        # 按它解码会把上游中文错误详情变成乱码。
+        try:
+            return self._content.decode("utf-8")
+        except UnicodeDecodeError:
+            pass
         try:
             return self._content.decode(self.encoding, "replace")
         except LookupError:  # 上游声明了不存在的字符集
@@ -1525,6 +1531,7 @@ def _transcribe_audio_file(audio_file):
     if (
         isinstance(duration, bool)
         or not isinstance(duration, (int, float))
+        or not math.isfinite(duration)
         or duration < 0
     ):
         duration = 0.0
@@ -2074,13 +2081,17 @@ class _StartupLogHandler(logging.Handler):
         # 用流自身的编码（Windows 控制台默认 GBK）转义编不出的字符：直接 write 会抛
         # UnicodeEncodeError，而交给 handleError 会把整条日志吞掉。backslashreplace
         # 保证一定能写出，内容是转义形式而不是丢失。
-        stream = getattr(sys, self._stream_name)
+        stream = getattr(sys, self._stream_name, None)
+        if stream is None:
+            # pythonw / --windowed 打包时 sys.stdout 为 None；继续 write 会在
+            # 启动段抛 AttributeError 直接打死进程。
+            return
         text = self.format(record) + "\n"
         encoding = getattr(stream, "encoding", None) or "gbk"
         try:
             stream.write(text.encode(encoding, "backslashreplace").decode(encoding))
             stream.flush()
-        except (OSError, ValueError):  # 流已关闭等真实 I/O 故障，交回 logging 约定
+        except (OSError, ValueError, AttributeError, LookupError):
             self.handleError(record)
 
 
@@ -2105,6 +2116,9 @@ def _configure_startup_logging():
     if LOGGER.getEffectiveLevel() > logging.INFO:
         # 根 logger 默认 WARNING 会把 LOGGER.info 整个吞掉；只降到 INFO，不放开 DEBUG
         LOGGER.setLevel(logging.INFO)
+    # waitress.serve() 内部会调 logging.basicConfig() 给 root 加 handler；
+    # 不关闭传播会让每条日志经 root 再打一遍（INFO 还会漏进 stderr）。
+    LOGGER.propagate = False
 
 
 def _probe_host(host):
@@ -2145,7 +2159,11 @@ def _serves_this_service(host, port, timeout=1.5):
     """
     url = f"{_browser_url(host, port)}/healthz"
     try:
-        response = requests.get(url, timeout=timeout)
+        # 本机探测必须绕过 HTTP_PROXY：否则代理会把 127.0.0.1 的请求转走，
+        # 健康检查拿不到本服务 payload，误判成「端口被别的程序占用」。
+        response = requests.get(
+            url, timeout=timeout, proxies={"http": None, "https": None}
+        )
     except requests.exceptions.RequestException:
         return False
     if response.status_code != 200:
@@ -2156,9 +2174,11 @@ def _serves_this_service(host, port, timeout=1.5):
         return False
     if not isinstance(payload, dict):
         return False
-    return any(
-        field in payload
-        for field in ("status", "s2t_configured", "optimization_configured")
+    return (
+        payload.get("status") == "ok"
+        and "s2t_configured" in payload
+        and "optimization_configured" in payload
+        and "max_upload_mb" in payload
     )
 
 
