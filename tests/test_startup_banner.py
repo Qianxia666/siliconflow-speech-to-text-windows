@@ -80,6 +80,15 @@ def startup(monkeypatch, capsys):
     之间的 TOCTOU 已被兜底」。
     """
 
+    # 默认让端口探测认为「无人监听」：真实探测取决于开发机上 5000/5099 端口
+    # 是否恰好被本服务或别的程序占用，会让这些用例在本地假失败（CI 端口恰好
+    # 空闲所以一直绿）。需要「端口被占用」分支的用例在测试体内用
+    # ``_occupies_port`` 覆盖这个桩。
+    def _refused(*_args, **_kwargs):
+        raise ConnectionRefusedError("port closed in tests")
+
+    monkeypatch.setattr(socket, "create_connection", _refused)
+
     def _run(_serve_error=None, **overrides):
         for key in APP_ENV_KEYS:
             monkeypatch.delenv(key, raising=False)

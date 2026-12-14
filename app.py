@@ -1090,6 +1090,7 @@ def _reduce_text_fragments(
         return {"status": "error", "message": f"{operation}没有可处理的内容"}
 
     previous_count = len(pending)
+    previous_length = sum(len(fragment) for fragment in pending)
     for level in range(1, max_levels + 1):
         combined = "\n\n".join(pending)
         batches = [
@@ -1117,14 +1118,18 @@ def _reduce_text_fragments(
         pending = [result["content"] for result in results]
         if len(pending) == 1:
             return {"status": "success", "content": pending[0]}
-        if len(pending) >= previous_count:
-            # 每层都会按 CHUNK_TARGET_SIZE 重新切分：若模型输出与输入相当，
-            # 批次数不会下降，跑满 max_levels 只是成倍消耗上游调用后仍然失败。
+        current_length = sum(len(fragment) for fragment in pending)
+        # 批次数由 CHUNK_TARGET_SIZE 量化：模型每层只压缩几个百分点时，长度
+        # 明明在下降，批次数却可能原地不动。只看批次数会把「再跑一层就能
+        # 收敛」的文本判死，用户丢掉本可拿到结果。零压缩的判据必须是
+        # 批次数与总长度都没下降。
+        if len(pending) >= previous_count and current_length >= previous_length:
             return {
                 "status": "error",
                 "message": f"{operation}文本过长，归并在第 {level} 层无法收敛，请缩短内容后重试",
             }
         previous_count = len(pending)
+        previous_length = current_length
 
     return {
         "status": "error",
@@ -1557,19 +1562,19 @@ def _transcribe_audio_file(audio_file):
 # =============================================================
 @app.route("/")
 def index():
-    s2t_configured = bool(S2T_API_KEY and S2T_MODEL and _is_valid_http_url(S2T_API_URL))
-    calibration_configured = _opt_configuration_error(CALIBRATION_MODEL, "校准") is None
-    summary_configured = _opt_configuration_error(SUMMARY_MODEL, "摘要") is None
-    notes_configured = _opt_configuration_error(NOTES_MODEL, "笔记生成") is None
+    # 与 /healthz 共用同一组判定，避免页面横幅与存活探针对可用性各说一套
+    # （/healthz 的字段还用于单实例探测）。
+    s2t_configured = _s2t_configured()
+    flags = _feature_configuration_flags()
     return render_template(
         "index.html",
         max_upload_bytes=MAX_UPLOAD_BYTES,
         max_upload_mb=MAX_UPLOAD_MB,
         max_text_chars=MAX_TEXT_CHARS,
         s2t_configured=s2t_configured,
-        calibration_configured=calibration_configured,
-        summary_configured=summary_configured,
-        notes_configured=notes_configured,
+        calibration_configured=flags["calibration"],
+        summary_configured=flags["summary"],
+        notes_configured=flags["notes"],
         repository_url=REPOSITORY_URL,
         app_config={
             "request_timeout_ms": FRONTEND_REQUEST_TIMEOUT_MS,
@@ -1599,21 +1604,15 @@ def legacy_favicon():
 
 @app.route("/healthz")
 def healthcheck():
-    calibration_configured = _opt_configuration_error(CALIBRATION_MODEL, "校准") is None
-    summary_configured = _opt_configuration_error(SUMMARY_MODEL, "摘要") is None
-    notes_configured = _opt_configuration_error(NOTES_MODEL, "笔记生成") is None
+    flags = _feature_configuration_flags()
     return jsonify(
         {
             "status": "ok",
-            "s2t_configured": bool(
-                S2T_API_KEY and S2T_MODEL and _is_valid_http_url(S2T_API_URL)
-            ),
-            "optimization_configured": any(
-                (calibration_configured, summary_configured, notes_configured)
-            ),
-            "calibration_configured": calibration_configured,
-            "summary_configured": summary_configured,
-            "notes_configured": notes_configured,
+            "s2t_configured": _s2t_configured(),
+            "optimization_configured": any(flags.values()),
+            "calibration_configured": flags["calibration"],
+            "summary_configured": flags["summary"],
+            "notes_configured": flags["notes"],
             "max_upload_mb": MAX_UPLOAD_MB,
             "max_text_chars": MAX_TEXT_CHARS,
         }
@@ -2022,10 +2021,12 @@ def request_entity_too_large(_error):
                 }
             }
         ), 413
-    if request.path.startswith("/api/"):
+    if request.path in JSON_BODY_PATHS:
         # 文本接口的超限来源是 JSON 正文/待处理文本，不是音频文件；
         # 沿用「上传文件过大」会把用户引向错误的方向。
         return jsonify({"error": "请求体或文本过长，请缩短后重试"}), 413
+    # /api/transcribe 是音频上传，和 /v1、页面路由一样需要给出 MB 上限，
+    # 这是用户唯一能直接照做的修复信息。
     return jsonify({"error": f"上传文件过大，最大支持 {MAX_UPLOAD_MB} MB"}), 413
 
 
