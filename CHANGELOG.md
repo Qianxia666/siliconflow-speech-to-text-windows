@@ -28,8 +28,7 @@
 
 ### Changed
 
-- 前端请求超时不再硬编码：改读后端下发的 `app_config.request_timeout_ms`（当前 **960000 ms**，
-  即 `(API_TIMEOUT_SECONDS × RETRY_ATTEMPTS + 60) × 1000` = 300×3+60 秒；定义 `app.py:168`，下发 `app.py:1211-1217`）。
+- 前端请求超时不再硬编码：改读后端下发的 `app_config.request_timeout_ms`（当前 **21600000 ms**，即 6 小时，由 `FRONTEND_REQUEST_TIMEOUT_MS` 定义）。
   调整后端超时或重试次数时前端自动跟随，避免「后端还在重试、前端已放弃」的假失败。
 - `countCharacters()`（`static/script.js:197`）改为索引循环累计，去掉每次输入都新建数组 / `filter` 的分配，
   降低长文本输入时的计时抖动；代理对（emoji）计数行为不变（自测样例见 `:195`）。

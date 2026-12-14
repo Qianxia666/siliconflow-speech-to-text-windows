@@ -217,6 +217,9 @@ CHUNK_PROCESSING_THRESHOLD = max(
     _positive_int_env("CHUNK_PROCESSING_THRESHOLD", 5500, 500, 50000),
 )
 MAX_CONCURRENT_WORKERS = _positive_int_env("MAX_CONCURRENT_WORKERS", 3, 1, 16)
+# 传给下一块的「上一句」上下文上限。英文/无标点转写稿里整块会被当成一句，
+# 原样传给下一个分块会让每次校准请求的输入接近翻倍（token 与耗时同步上涨）。
+CONTEXT_SENTENCE_MAX_CHARS = 200
 RETRY_ATTEMPTS = _positive_int_env("RETRY_ATTEMPTS", 3, 1, 10)
 API_TIMEOUT_SECONDS = _positive_int_env("API_TIMEOUT_SECONDS", 300, 5, 1800)
 RETRY_BACKOFF_SECONDS = _positive_int_env("RETRY_BACKOFF_SECONDS", 2, 1, 60)
@@ -807,7 +810,8 @@ def _url_for_log(value):
     if not parsed.scheme or not host:
         return "<invalid-url>"
     netloc = f"{host}:{port}" if port else host
-    return f"{parsed.scheme}://{netloc}{parsed.path or ''}"
+    # 非法 scheme 仍可能带控制字符，与控制台日志的转义口径保持一致。
+    return _escape_log_text(f"{parsed.scheme}://{netloc}{parsed.path or ''}")
 
 
 def _opt_configuration_error(model, feature_name):
@@ -1234,7 +1238,9 @@ def _get_last_sentence(text):
         for part in re.split(r"(?<=[。？！；;!?\n])", text.strip())
         if part.strip()
     ]
-    return sentences[-1] if sentences else text.strip()
+    last = sentences[-1] if sentences else text.strip()
+    # 没有句末标点（英文转写常见）时 last 就是整块，必须截断后再当上下文用。
+    return last[-CONTEXT_SENTENCE_MAX_CHARS:]
 
 
 def _optimize_chunk_with_retry(chunk_data):

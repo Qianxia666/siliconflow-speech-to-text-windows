@@ -34,7 +34,7 @@
 - **文本校准** — 用对话模型消除停顿、重复、语气词与同音错字；校准失败时自动回退到原始转写并附提示。
 - **智能摘要** — Map/Reduce 两段式：按 `CHUNK_TARGET_SIZE` 分块并发提要点，再归并成连贯摘要。
 - **结构化笔记** — 按「草稿 → 自查 → 优化」的提示词链生成笔记，长文本同样分块后归并。
-- **长文本与失败重试** — 超过 `CHUNK_PROCESSING_THRESHOLD` 字符才启用分块；上游返回 408、425、429、500、502、503、504 时按线性退避重试，用尽后返回明确错误。
+- **长文本与失败重试** — 超过 `CHUNK_PROCESSING_THRESHOLD` 字符才启用分块；上游返回 408、425、429、500、502、503、504 时按指数退避重试（基数 × 2ⁿ + 抖动，单次最长 60 秒），用尽后返回明确错误。
 - **OpenAI 兼容对外接口** — 暴露 `s2t-calibrated`、`s2t-summarized` 两个虚拟模型，供第三方客户端直接调用，Bearer Token 鉴权。
 - **默认只监听本机** — `HOST` 默认 `127.0.0.1`；`/api/*` 另有限流、跨站 Origin 拦截与安全响应头。
 
@@ -122,7 +122,7 @@ PORT=5000
 用 `ipconfig` 查看本机 IPv4 地址，然后在其他设备访问 `http://192.168.x.x:5000`。
 
 - 用 IP 直连：`HOST` 为通配地址时，跨站守卫放行 IP 字面量来源，无需额外配置。
-- 用域名访问（例如反向代理后的 `stt.example.com`）：必须把域名写入 `ALLOWED_ORIGIN_HOSTS=stt.example.com`，否则 `POST /api/*` 返回 `403`。
+- 用域名访问（例如反向代理后的 `stt.example.com`）：必须把来源写入 `ALLOWED_ORIGIN_HOSTS=stt.example.com:443`（反向代理对外是 80/443 时必须显式带端口；只写主机名按 `PORT` 解析），否则 `POST /api/*` 返回 `403`。
 - `HOST` 设为具体网卡 IP 时，自动打开的 `127.0.0.1` 不可用，请直接访问该 IP。
 - 监听所有网卡时启动横幅会额外告警。`/api/*` 没有鉴权，任何能连上端口的人都能消耗你的上游额度，因此对外提供服务时应放在反向代理之后并设置 `API_ACCESS_TOKEN`，详见[安全设计](#安全设计)。
 
@@ -151,7 +151,7 @@ PORT=5000
 | `MAX_TEXT_CHARS` | `250000` | 单次处理的文本字符上限 |
 | `API_TIMEOUT_SECONDS` | `300` | 单次上游请求超时，允许 5–1800 秒 |
 | `RETRY_ATTEMPTS` | `3` | 单次上游调用的尝试次数，允许 1–10 |
-| `RETRY_BACKOFF_SECONDS` | `2` | 线性退避基数：第 n 次失败后等待 `基数 × n` 秒，允许 1–60 |
+| `RETRY_BACKOFF_SECONDS` | `2` | 指数退避基数（秒）：第 n 次失败后等待 `基数 × 2ⁿ + 抖动`，单次最长 60 秒；允许 1–60 |
 | `CHUNK_TARGET_SIZE` | `5000` | 长文本分块大小，允许 500–50000 字符 |
 | `CHUNK_PROCESSING_THRESHOLD` | `5500` | 超过该字符数才启用分块，且不小于 `CHUNK_TARGET_SIZE` |
 | `MAX_CONCURRENT_WORKERS` | `3` | 分块并发数，允许 1–16 |
@@ -281,7 +281,7 @@ LICENSE                   MIT
 
 **1. `POST /api/*` 返回 403「跨站请求已被拒绝」**
 
-页面是通过域名访问的，或从 `file://` 打开。把访问用的域名写入 `ALLOWED_ORIGIN_HOSTS`（逗号分隔，只写主机名），重启 exe。用 IP 直连不需要配置。
+页面是通过域名访问的，或从 `file://` 打开。把访问用的来源写入 `ALLOWED_ORIGIN_HOSTS`（逗号分隔；反向代理对外是 80/443 时写 `域名:443`），重启 exe。用 IP 直连不需要配置。
 
 **2. 端口 5000 被占用，服务起不来**
 
@@ -355,7 +355,7 @@ Compared with the Linux edition, only the delivery format differs:
 - **Text calibration** — A chat model removes filler words, repetitions, and homophone errors. If calibration fails, the raw transcript is returned with a warning.
 - **Map/Reduce summarization** — Text is chunked at `CHUNK_TARGET_SIZE`, key points are extracted concurrently, then merged into a coherent summary.
 - **Structured notes** — A draft → self-check → refine prompt chain produces structured academic notes, with chunked merging for long input.
-- **Chunking and retries** — Chunking starts above `CHUNK_PROCESSING_THRESHOLD` characters; upstream 408, 425, 429, 500, 502, 503, and 504 responses retry with linear backoff, then surface a clear error.
+- **Chunking and retries** — Chunking starts above `CHUNK_PROCESSING_THRESHOLD` characters; upstream 408, 425, 429, 500, 502, 503, and 504 responses retry with exponential backoff (base × 2ⁿ plus jitter, capped at 60 s per wait), then surface a clear error.
 - **OpenAI-compatible API** — Exposes the virtual models `s2t-calibrated` and `s2t-summarized` for third-party clients behind Bearer authentication.
 - **Loopback by default** — `HOST` defaults to `127.0.0.1`; `/api/*` additionally has rate limiting, cross-site Origin checks, and hardening headers.
 
@@ -443,7 +443,7 @@ PORT=5000
 Find the machine's IPv4 address with `ipconfig`, then open `http://192.168.x.x:5000` from the other device.
 
 - Direct IP access works without extra configuration: with a wildcard listener, the cross-site guard accepts IP-literal hosts.
-- Access through a domain (for example `stt.example.com` behind a reverse proxy) requires listing it in `ALLOWED_ORIGIN_HOSTS=stt.example.com`; otherwise `POST /api/*` returns `403`.
+- Access through a domain (for example `stt.example.com` behind a reverse proxy) requires listing the origin in `ALLOWED_ORIGIN_HOSTS=stt.example.com:443` (include the port when the proxy exposes 80/443; a bare hostname is matched against `PORT`); otherwise `POST /api/*` returns `403`.
 - If `HOST` is set to a specific NIC address, the auto-opened `127.0.0.1` URL will not work; use that IP instead.
 - When listening on all interfaces, the startup banner prints an extra warning. `/api/*` has no authentication, so anyone who can reach the port can spend your upstream quota. For anything beyond a trusted LAN, place the service behind a reverse proxy and set `API_ACCESS_TOKEN`; see [Security design](#security-design).
 
@@ -472,7 +472,7 @@ The `.env` file must sit next to the exe, one `KEY=VALUE` per line, with `#` sta
 | `MAX_TEXT_CHARS` | `250000` | Character limit for a single text-processing call |
 | `API_TIMEOUT_SECONDS` | `300` | Upstream request timeout, 5–1800 seconds |
 | `RETRY_ATTEMPTS` | `3` | Attempts per upstream call, 1–10 |
-| `RETRY_BACKOFF_SECONDS` | `2` | Linear backoff base: after failure n, wait base × n seconds, 1–60 |
+| `RETRY_BACKOFF_SECONDS` | `2` | Exponential backoff base in seconds: after failure n, wait base × 2ⁿ plus jitter, capped at 60 s per wait; 1–60 |
 | `CHUNK_TARGET_SIZE` | `5000` | Chunk size for long text, 500–50000 characters |
 | `CHUNK_PROCESSING_THRESHOLD` | `5500` | Chunking starts above this character count and never below `CHUNK_TARGET_SIZE` |
 | `MAX_CONCURRENT_WORKERS` | `3` | Concurrent chunk workers, 1–16 |
@@ -602,7 +602,7 @@ Build outputs `build/`, `dist/`, `*.spec`, and `.venv/` are ignored by `.gitigno
 
 **1. `POST /api/*` returns 403**
 
-The page was opened through a domain or from `file://`, and the service rejected the cross-site request. Add that hostname to `ALLOWED_ORIGIN_HOSTS` (comma-separated, hostnames only) and restart the exe. Direct IP access needs no configuration.
+The page was opened through a domain or from `file://`, and the service rejected the cross-site request. Add that origin to `ALLOWED_ORIGIN_HOSTS` (comma separated; use `host:443` when a reverse proxy exposes 80/443) and restart the exe. Direct IP access needs no configuration.
 
 **2. Port 5000 is already in use**
 
