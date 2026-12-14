@@ -24,16 +24,24 @@ EXPECTED_APP_CONFIG_KEYS = {
 }
 
 
-def _expected_timeout_ms(module):
+SIX_HOURS_MS = 6 * 60 * 60 * 1000
+
+
+def _single_retry_chain_ms(module):
     return (module.API_TIMEOUT_SECONDS * module.RETRY_ATTEMPTS + 60) * 1000
 
 
-def test_frontend_timeout_covers_the_whole_retry_chain(load_app):
-    module = load_app(API_TIMEOUT_SECONDS=20, RETRY_ATTEMPTS=2)
+def test_frontend_timeout_is_a_safety_ceiling_for_chunked_work(load_app):
+    """前端超时只作兜底：必须远大于单条重试链，才能覆盖多分块的最坏耗时。
 
-    # 单次 20s × 2 次重试 + 60s 退避/网络余量
-    assert _expected_timeout_ms(module) == 100000
-    assert module.FRONTEND_REQUEST_TIMEOUT_MS == 100000
+    历史缺陷：按「单次上游超时 × 重试次数 + 60s」计算（默认 960s），长文本分块
+    处理必然超时；前端 abort 后后端仍在跑并继续计费。现在固定为 6 小时安全上限，
+    真正的取消只能靠刷新页面。
+    """
+    module = load_app(API_TIMEOUT_SECONDS=1800, RETRY_ATTEMPTS=10)
+
+    assert module.FRONTEND_REQUEST_TIMEOUT_MS == SIX_HOURS_MS
+    assert module.FRONTEND_REQUEST_TIMEOUT_MS > _single_retry_chain_ms(module)
 
 
 def test_frontend_timeout_is_an_integer_millisecond_value(load_app):
@@ -67,7 +75,7 @@ def test_index_passes_app_config_to_the_template(load_app, monkeypatch):
     assert captured["template"] == "index.html"
     assert set(captured["app_config"]) == EXPECTED_APP_CONFIG_KEYS
     assert captured["app_config"] == {
-        "request_timeout_ms": 100000,
+        "request_timeout_ms": SIX_HOURS_MS,
         "max_upload_mb": 7,
         "max_text_chars": 1234,
         "rate_limit_per_minute": 5,

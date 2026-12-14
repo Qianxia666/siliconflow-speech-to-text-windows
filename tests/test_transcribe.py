@@ -142,7 +142,28 @@ def test_happy_path_verbose_json_returns_json_object(load_app, fake_upstream):
     )
 
     assert response.status_code == 200
-    assert response.get_json()["text"] == CALIBRATED_TEXT
+    body = response.get_json()
+    assert body["text"] == CALIBRATED_TEXT
+    # OpenAI Whisper verbose_json 的最小字段集必须齐备。
+    assert body["task"] == "transcribe"
+    assert body["language"] == ""
+    assert body["duration"] == 0.0
+    assert body["segments"] == []
+
+
+def test_verbose_json_reports_upstream_duration(load_app, fake_upstream):
+    module = load_app()
+    fake_upstream(
+        module,
+        transcribe=FakeResponse(200, {"text": RAW_TRANSCRIPTION, "duration": 12.5}),
+    )
+
+    response = _post_v1(
+        module, module.app.test_client(), response_format="verbose_json"
+    )
+
+    assert response.status_code == 200
+    assert response.get_json()["duration"] == 12.5
 
 
 def test_summarize_model_returns_summary(load_app, fake_upstream):

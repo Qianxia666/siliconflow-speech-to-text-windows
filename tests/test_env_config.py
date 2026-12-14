@@ -124,6 +124,42 @@ def test_dotenv_with_unknown_encoding_is_ignored_with_warning(
     )
 
 
+def test_dotenv_with_nul_bytes_is_ignored_as_suspicious(
+    load_app, monkeypatch, tmp_path
+):
+    """UTF-16 另存的文件能被 UTF-8 解码成功但满是 NUL，必须整份丢弃并告警。"""
+    module = load_app()
+    env_path = tmp_path / ".env"
+    env_path.write_bytes("S2T_TEST_UTF16_KEY=值\n".encode("utf-16-le"))
+    monkeypatch.delenv("S2T_TEST_UTF16_KEY", raising=False)
+    module._ENV_FILE_WARNINGS.clear()
+
+    module._load_dotenv(str(env_path))
+
+    assert "S2T_TEST_UTF16_KEY" not in os.environ
+    assert any("NUL" in warning for warning in module._ENV_FILE_WARNINGS)
+
+
+def test_dotenv_skips_key_values_containing_nul(load_app, monkeypatch, tmp_path):
+    """兜底：含 NUL 的键值不得写入 os.environ（会被下游按 C 字符串截断）。"""
+    module = load_app()
+    env_path = tmp_path / ".env"
+    env_path.write_text("placeholder", encoding="utf-8")
+    monkeypatch.delenv("S2T_TEST_IDLE_KEY", raising=False)
+    module._ENV_FILE_WARNINGS.clear()
+    monkeypatch.setattr(
+        module,
+        "_read_env_text",
+        lambda _path: ("S2T_TEST_IDLE_KEY=ok\nS2T_TEST_NUL\x00KEY=bad\n", None),
+    )
+
+    module._load_dotenv(str(env_path))
+
+    assert os.environ.pop("S2T_TEST_IDLE_KEY", None) == "ok"
+    assert not any("\x00" in key for key in os.environ)
+    assert any("NUL" in warning for warning in module._ENV_FILE_WARNINGS)
+
+
 # --- 日志脱敏 ---------------------------------------------------------------
 
 

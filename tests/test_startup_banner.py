@@ -34,6 +34,7 @@ import threading
 import webbrowser
 
 import pytest
+import requests
 import waitress
 from conftest import APP_ENV_KEYS, BASE_ENV
 
@@ -64,6 +65,7 @@ class _Probes:
         self.serve_calls = []
         self.browser_calls = []
         self.exit_code = None
+        self.serve_error = None
 
 
 @pytest.fixture
@@ -71,11 +73,14 @@ def startup(monkeypatch, capsys):
     """按给定环境变量执行一次 ``__main__`` 启动段，返回探针与双通道输出。
 
     返回的 ``captured`` 带 ``out`` / ``err`` 两个属性：告警类消息在 ``err``，
-    纯启动信息在 ``out``。端口占用分支会 ``sys.exit(0)``，退出码记录在
+    纯启动信息在 ``out``。端口占用分支会 ``sys.exit()``，退出码记录在
     ``probes.exit_code`` 上而不是让用例直接崩掉。
+
+    ``_serve_error`` 可注入 ``serve()`` 抛出的异常，用来验证「probe → serve
+    之间的 TOCTOU 已被兜底」。
     """
 
-    def _run(**overrides):
+    def _run(_serve_error=None, **overrides):
         for key in APP_ENV_KEYS:
             monkeypatch.delenv(key, raising=False)
         for key, value in {**BASE_ENV, **overrides}.items():
@@ -85,6 +90,7 @@ def startup(monkeypatch, capsys):
                 monkeypatch.setenv(key, str(value))
 
         probes = _Probes()
+        probes.serve_error = _serve_error
 
         def _fake_timer(interval, function, args=None, kwargs=None):
             timer = _FakeTimer(interval, function, args or (), kwargs or {})
@@ -93,6 +99,8 @@ def startup(monkeypatch, capsys):
 
         def _fake_serve(app, **kwargs):
             probes.serve_calls.append({"app": app, **kwargs})
+            if probes.serve_error is not None:
+                raise probes.serve_error
 
         monkeypatch.setattr(threading, "Timer", _fake_timer)
         monkeypatch.setattr(webbrowser, "open", probes.browser_calls.append)
@@ -255,15 +263,83 @@ class _FakeSocket:
         return False
 
 
-def test_occupied_port_reports_and_exits_instead_of_traceback(startup, monkeypatch):
+class _FakeHealthResponse:
+    def __init__(self, status_code, payload):
+        self.status_code = status_code
+        self._payload = payload
+
+    def json(self):
+        if self._payload is None:
+            raise ValueError("not JSON")
+        return self._payload
+
+
+def _occupies_port(monkeypatch):
+    """让 TCP 探测认为端口有人在听；真正的归属由 /healthz 探测决定。"""
     monkeypatch.setattr(
         socket, "create_connection", lambda *_args, **_kwargs: _FakeSocket()
+    )
+
+
+def test_port_owned_by_another_program_is_not_treated_as_running(startup, monkeypatch):
+    """端口被别的本地程序监听时，必须以退出码 1 结束，不能打开别人的服务。"""
+    _occupies_port(monkeypatch)
+    monkeypatch.setattr(
+        requests,
+        "get",
+        lambda *_args, **_kwargs: _FakeHealthResponse(200, {"hello": "world"}),
+    )
+
+    probes, captured = startup(PORT="5098")
+
+    assert probes.exit_code == 1
+    assert probes.serve_calls == [], "端口被占用时不得再调用 serve()"
+    assert "端口 5098 已被其它程序占用" in captured.err
+    assert "已在运行" not in captured.err
+    assert probes.browser_calls == [], "不得把浏览器打开到别人的服务"
+
+
+def test_port_owned_by_this_service_reuses_the_running_instance(startup, monkeypatch):
+    """/healthz 返回本服务的特征字段时才认定为「已在运行」并退出 0。"""
+    _occupies_port(monkeypatch)
+    monkeypatch.setattr(
+        requests,
+        "get",
+        lambda *_args, **_kwargs: _FakeHealthResponse(200, {"status": "ok"}),
     )
 
     probes, captured = startup(PORT="5098")
 
     assert probes.exit_code == 0
-    assert probes.serve_calls == [], "端口已占用时不得再调用 serve()"
-    assert "端口 5098 已被占用" in captured.err
-    assert "已在运行" in captured.err
+    assert probes.serve_calls == []
+    assert "端口 5098 上已有本服务在运行" in captured.err
     assert probes.browser_calls == ["http://127.0.0.1:5098"]
+
+
+def test_unreachable_healthz_probe_means_foreign_listener(startup, monkeypatch):
+    """healthz 探测本身失败（非本服务的协议）同样按「其它程序占用」处理。"""
+    _occupies_port(monkeypatch)
+
+    def _cannot_probe(*_args, **_kwargs):
+        raise requests.exceptions.ConnectionError("not our service")
+
+    monkeypatch.setattr(requests, "get", _cannot_probe)
+
+    probes, captured = startup(PORT="5098")
+
+    assert probes.exit_code == 1
+    assert "已被其它程序占用" in captured.err
+    assert probes.browser_calls == []
+
+
+def test_serve_bind_failure_prints_friendly_message(startup, monkeypatch):
+    """probe → serve 的 TOCTOU：绑定失败要给一句人话并以 1 退出。"""
+    probes, captured = startup(
+        _serve_error=OSError(98, "Address already in use"),
+        PORT="5096",
+        S2T_NO_BROWSER="1",
+    )
+
+    assert probes.exit_code == 1
+    assert "无法监听 127.0.0.1:5096" in captured.err
+    assert "Address already in use" in captured.err

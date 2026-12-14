@@ -102,7 +102,7 @@ def test_wrong_method_returns_json_405(load_app):
 
 
 def test_repeated_auth_failures_are_throttled(load_app):
-    """连续猜 token 会触发独立的失败计数（10 次/分钟 → 429），与请求限流分开。"""
+    """连续猜 token 会触发独立的失败计数，但语义仍是 401（带 Retry-After）。"""
     module = load_app()
     client = _client(module)
     wrong = {"Authorization": "Bearer wrong-token"}
@@ -114,8 +114,9 @@ def test_repeated_auth_failures_are_throttled(load_app):
     blocked = client.get("/v1/models", headers=wrong)
 
     assert statuses == [401] * limit
-    assert blocked.status_code == 429
+    # 认证失败不是限流：状态码保持 401，只用 Retry-After 告知冷却时长。
+    assert blocked.status_code == 401
     assert blocked.headers["Retry-After"].isdigit()
-    assert blocked.get_json()["error"]["type"] == "rate_limit_error"
+    assert blocked.get_json()["error"]["type"] == "invalid_request_error"
     # 认证失败计数不影响携带正确 token 的调用。
     assert client.get("/v1/models", headers=AUTH_HEADERS).status_code == 200

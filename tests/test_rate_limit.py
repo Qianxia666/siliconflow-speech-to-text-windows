@@ -88,19 +88,53 @@ def test_rate_limit_isolates_clients_by_remote_addr(load_app):
     assert _post_summarize(second).status_code == 400
 
 
-def test_v1_is_rate_limited_too(load_app):
+def _v1_transcription(module, client):
+    return client.post(
+        "/v1/audio/transcriptions",
+        data={"model": module.MODEL_CALIBRATE},
+        headers=AUTH_HEADERS,
+        content_type="multipart/form-data",
+    )
+
+
+def test_v1_transcription_is_rate_limited_too(load_app):
     """`/v1/*` 有 token 鉴权，但同样不能无限刷上游额度。"""
     module = load_app(RATE_LIMIT_PER_MINUTE=1)
     client = _client(module)
 
-    assert client.get("/v1/models", headers=AUTH_HEADERS).status_code == 200
-    blocked = client.get("/v1/models", headers=AUTH_HEADERS)
+    first = _v1_transcription(module, client)
+    blocked = _v1_transcription(module, client)
 
+    assert first.status_code == 400, "缺文件应返回 400，说明已穿过限流层"
     assert blocked.status_code == 429
     assert blocked.headers["Retry-After"].isdigit()
     assert blocked.get_json()["error"]["type"] == "rate_limit_error"
     # UI 路由不参与限流。
     assert client.get("/healthz").status_code == 200
+
+
+def test_models_probe_does_not_consume_the_v1_bucket(load_app):
+    """/v1/models 只是能力探测，不触达上游，不应占用限流额度。"""
+    module = load_app(RATE_LIMIT_PER_MINUTE=1)
+    client = _client(module)
+
+    statuses = [
+        client.get("/v1/models", headers=AUTH_HEADERS).status_code for _ in range(5)
+    ]
+
+    assert statuses == [200] * 5
+
+
+def test_api_and_v1_use_independent_rate_limit_buckets(load_app):
+    """泄漏的 token 刷满 /v1 不应把本机 UI 的 /api/* 一起打成 429。"""
+    module = load_app(RATE_LIMIT_PER_MINUTE=1)
+    client = _client(module)
+
+    assert _v1_transcription(module, client).status_code == 400
+    assert _v1_transcription(module, client).status_code == 429
+    # /api 使用独立计数桶：上面的 /v1 计数不影响这里。
+    assert _post_summarize(client).status_code == 400
+    assert _post_summarize(client).status_code == 429
 
 
 def test_limiter_counts_are_thread_safe(load_app):
@@ -223,10 +257,27 @@ def test_allowed_origin_hosts_env_is_honoured(load_app, monkeypatch):
 
     response = _post_summarize(
         _client(module),
-        {"Origin": "https://stt.example.com", "Host": "stt.example.com"},
+        {"Origin": "http://stt.example.com:5000", "Host": "stt.example.com:5000"},
     )
 
     assert response.status_code == 400
+
+
+def test_port_80_is_not_trusted_when_the_service_listens_elsewhere(load_app):
+    """服务跑在 5000 时，127.0.0.1:80 上的另一个本地程序是不同来源，必须拒绝。"""
+    module = load_app()
+
+    assert module.SERVER_PORT == 5000
+    assert 80 not in module._trusted_origin_ports("127.0.0.1")
+    response = _post_summarize(_client(module), {"Origin": "http://127.0.0.1"})
+
+    assert response.status_code == 403
+
+
+def test_default_http_ports_are_trusted_when_the_service_uses_them(load_app):
+    module = load_app(PORT=80)
+
+    assert module._trusted_origin_ports("127.0.0.1") >= {80, 443}
 
 
 @pytest.mark.parametrize(

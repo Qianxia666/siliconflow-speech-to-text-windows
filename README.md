@@ -128,7 +128,7 @@ PORT=5000
 
 ### 配置项
 
-`.env` 必须与 exe 同目录，格式为 `KEY=VALUE` 一行一项，`#` 开头为注释；行首的 `export ` 与包裹值的单/双引号会被去掉。文件须为 UTF-8（允许 BOM）；若用记事本另存为 ANSI（GBK），通常会解码失败，程序会打印告警并忽略整个文件。已存在的同名环境变量优先于 `.env` 中的值。
+`.env` 必须与 exe 同目录，格式为 `KEY=VALUE` 一行一项，`#` 开头为注释；行首的 `export ` 与包裹值的单/双引号会被去掉。文件须为 UTF-8（允许 BOM）；若用记事本另存为 ANSI（GBK），程序会按 GBK 回退读取并打印告警。解码结果若含 NUL 或替换字符（例如 UTF-16、Big5 被误读），视为编码不可信，整份文件忽略并告警。已存在的同名环境变量优先于 `.env` 中的值。
 
 | 变量 | 默认值 | 说明 |
 | --- | --- | --- |
@@ -144,8 +144,8 @@ PORT=5000
 | `API_ACCESS_TOKEN` | 空 | `/v1/*` 的 Bearer Token；留空时 `/v1/*` 一律 `503`；对 `/api/*` 无效 |
 | `HOST` | `127.0.0.1` | 监听地址；只有 `0.0.0.0` 等通配值才监听所有网卡 |
 | `PORT` | `5000` | 监听端口，允许 1–65535 |
-| `ALLOWED_ORIGIN_HOSTS` | 空 | 允许跨站调用 `/api/*` 的主机名，逗号分隔；只写主机名，不带 scheme 与端口 |
-| `RATE_LIMIT_PER_MINUTE` | `60` | `/api/*` 每客户端每分钟固定窗口上限；`0` 关闭；不影响 `/v1/*` |
+| `ALLOWED_ORIGIN_HOSTS` | 空 | 允许跨站调用 `/api/*` 的主机名，逗号分隔；可写成 `host:port`，反向代理对外是 80/443 时必须显式写端口 |
+| `RATE_LIMIT_PER_MINUTE` | `60` | `/api/*` 与 `/v1/*` 每客户端每分钟的固定窗口上限，两个接口各自独立计数；`0` 关闭；`/v1/models` 不计数 |
 | `TRUST_PROXY` | 空（关闭） | 取 `X-Forwarded-For` 最右一跳作为限流键；仅在自己可控的反向代理之后开启 |
 | `MAX_UPLOAD_MB` | `100` | 单个音频上传上限（MB），请求体上限另加 1 MB 的 multipart 余量 |
 | `MAX_TEXT_CHARS` | `250000` | 单次处理的文本字符上限 |
@@ -220,7 +220,7 @@ curl.exe http://127.0.0.1:5000/v1/audio/transcriptions `
 
 - `s2t-calibrated`：转写 + 校准；校准失败时返回原始文本，并附 `x_warning` 说明原因。
 - `s2t-summarized`：转写 + 校准 + 摘要；摘要失败时回退到当前最佳文本，同样附 `x_warning`。
-- `response_format` 支持 `json`、`text`、`verbose_json`；`text` 返回纯文本，`verbose_json` 与 `json` 的响应结构相同。
+- `response_format` 支持 `json`、`text`、`verbose_json`；`text` 返回纯文本，`verbose_json` 在 `json` 基础上补 `task`、`language`、`duration`（上游未提供时为 `0`）与 `segments`（固定为空数组）。
 - 请求中的 `model` 只能是这两个虚拟模型名，真实上游模型由服务端 `.env` 决定。
 
 #### Token 鉴权
@@ -235,7 +235,7 @@ curl.exe http://127.0.0.1:5000/v1/audio/transcriptions `
 - **两套接口、两种信任模型** — `/v1/*` 依赖 `API_ACCESS_TOKEN`；`/api/*` 只服务内置页面，不做 Token 鉴权，靠来源校验与限流限制滥用。
 - **常量时间比较** — `/v1/*` 的 Bearer Token 使用 `hmac.compare_digest` 比对，避免逐字节比较泄露前缀信息。
 - **跨站 Origin 拦截** — `POST /api/*` 会校验 `Origin` 主机：回环地址、`HOST` 指定的主机、`ALLOWED_ORIGIN_HOSTS` 中的主机放行；`Origin: null` 视为跨站；缺少 `Origin` 的请求（如 `curl`）放行。通配监听时只放行 IP 字面量来源，域名来源仍需显式登记，以阻挡 DNS rebinding。
-- **固定窗口限流** — `/api/*` 默认每客户端每分钟 60 次，超限返回 `429` 与 `Retry-After`，前端据此进入冷却倒计时；限流键默认取 TCP 对端地址，不信任 `X-Forwarded-For`（`TRUST_PROXY` 关闭），计数器 key 表另有 10000 条上限防止内存被撑爆。
+- **固定窗口限流** — `/api/*` 与 `/v1/*` 各自一个每客户端每分钟 60 次的计数桶，超限返回 `429` 与 `Retry-After`，前端据此进入冷却倒计时；`/v1/models` 只是能力探测，不计数；连续认证失败仍返回 `401`（附 `Retry-After`）而不是伪装成限流。限流键默认取 TCP 对端地址，不信任 `X-Forwarded-For`（`TRUST_PROXY` 关闭），计数器 key 表另有 10000 条上限防止内存被撑爆。
 - **上传与文本上限** — 请求体上限为 `MAX_UPLOAD_MB` 加 1 MB multipart 余量，超限返回 `413`；文本超过 `MAX_TEXT_CHARS` 同样拒绝，避免大请求打满内存。
 - **错误详情脱敏** — 回传给客户端的上游错误最多保留 200 字符，且会替换已配置的 `S2T_API_KEY`、`OPT_API_KEY`、`API_ACCESS_TOKEN` 以及 `sk-` 形态的 token。
 - **安全响应头与渲染** — 所有响应附加 `X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`、`Referrer-Policy: no-referrer`；CSP 将脚本、连接、字体、表单限制为同源，`img-src` 额外允许 `data:`，`style-src` 允许内联样式。前端插入服务端文本一律用 `textContent`。
@@ -272,6 +272,10 @@ LICENSE                   MIT
 </details>
 
 构建产物 `build/`、`dist/`、`*.spec` 与 `.venv/` 均被 `.gitignore` 忽略，不属于仓库内容。
+
+### 已知限制
+
+- **前端超时只是兜底，不是取消** — `app_config.request_timeout_ms` 固定为 6 小时，仅用于覆盖多分块处理的最坏耗时，避免前端先于后端放弃造成「假失败」。用户点「取消」只会让页面停止等待，服务端线程与上游请求仍会跑完并照常计费。要真正中断后端处理，只能刷新页面（或重启进程）；刷新后即可重新提交。
 
 ### 常见问题
 
@@ -445,7 +449,7 @@ Find the machine's IPv4 address with `ipconfig`, then open `http://192.168.x.x:5
 
 ### Configuration
 
-The `.env` file must sit next to the exe, one `KEY=VALUE` per line, with `#` starting a comment. A leading `export ` and surrounding single or double quotes are stripped. The file must be UTF-8 (BOM allowed); saving it as ANSI/GBK in Notepad usually fails to decode, so the app logs a warning and ignores the whole file. Existing environment variables take precedence over `.env` values.
+The `.env` file must sit next to the exe, one `KEY=VALUE` per line, with `#` starting a comment. A leading `export ` and surrounding single or double quotes are stripped. The file must be UTF-8 (BOM allowed); if it was saved as ANSI/GBK in Notepad, the app falls back to GBK and logs a warning. If the decoded text contains NUL or replacement characters (for example UTF-16 or Big5 misread), the encoding is treated as unreliable and the whole file is ignored with a warning. Existing environment variables take precedence over `.env` values.
 
 | Variable | Default | Description |
 | --- | --- | --- |
@@ -461,8 +465,8 @@ The `.env` file must sit next to the exe, one `KEY=VALUE` per line, with `#` sta
 | `API_ACCESS_TOKEN` | empty | Bearer token for `/v1/*`; when empty, `/v1/*` returns `503`; no effect on `/api/*` |
 | `HOST` | `127.0.0.1` | Listen address; only wildcard values such as `0.0.0.0` bind all interfaces |
 | `PORT` | `5000` | Listen port, 1–65535 |
-| `ALLOWED_ORIGIN_HOSTS` | empty | Comma-separated hostnames allowed to call `/api/*` cross-site; hostnames only, no scheme or port |
-| `RATE_LIMIT_PER_MINUTE` | `60` | Fixed-window limit per client per minute on `/api/*`; `0` disables it; does not apply to `/v1/*` |
+| `ALLOWED_ORIGIN_HOSTS` | empty | Comma-separated hostnames allowed to call `/api/*` cross-site; `host:port` is accepted and required when a reverse proxy exposes the service on 80/443 |
+| `RATE_LIMIT_PER_MINUTE` | `60` | Fixed-window limit per client per minute for `/api/*` and `/v1/*`, counted in two independent buckets; `0` disables it; `/v1/models` is not counted |
 | `TRUST_PROXY` | empty (off) | Uses the right-most `X-Forwarded-For` hop as the rate-limit key; enable only behind your own proxy |
 | `MAX_UPLOAD_MB` | `100` | Per-file upload limit in MB; the request body allows 1 MB of multipart overhead on top |
 | `MAX_TEXT_CHARS` | `250000` | Character limit for a single text-processing call |
@@ -537,7 +541,7 @@ curl.exe http://127.0.0.1:5000/v1/audio/transcriptions `
 
 - `s2t-calibrated`: transcription plus calibration. On failure the raw transcript is returned with an `x_warning` field.
 - `s2t-summarized`: transcription, calibration, and summarization. On failure the best available text is returned with an `x_warning` field.
-- `response_format` accepts `json`, `text`, and `verbose_json`; `text` returns plain text, and `verbose_json` has the same JSON shape as `json`.
+- `response_format` accepts `json`, `text`, and `verbose_json`; `text` returns plain text, while `verbose_json` adds `task`, `language`, `duration` (`0` when the upstream omits it), and `segments` (always an empty array) on top of the `json` shape.
 - `model` must be one of the two virtual names; the real upstream model comes from the server's `.env`.
 
 #### Token authentication
@@ -552,7 +556,7 @@ Only mechanisms that exist in the code are listed here:
 - **Two surfaces, two trust models** — `/v1/*` requires `API_ACCESS_TOKEN`; `/api/*` serves the bundled page, has no token auth, and relies on origin checks and rate limiting.
 - **Constant-time comparison** — Bearer tokens on `/v1/*` are compared with `hmac.compare_digest`, avoiding byte-by-byte prefix leakage.
 - **Cross-site Origin guard** — `POST /api/*` validates the `Origin` host against loopback hosts, the configured `HOST`, and `ALLOWED_ORIGIN_HOSTS`. `Origin: null` is treated as cross-site; requests without `Origin` (such as `curl`) are allowed. With a wildcard listener only IP-literal hosts pass, so a DNS-rebinding page still fails.
-- **Fixed-window rate limiting** — `/api/*` allows 60 requests per client per minute by default; excess requests get `429` with `Retry-After`, which the UI turns into a countdown. The key is the TCP peer address by default; `X-Forwarded-For` is ignored unless `TRUST_PROXY` is enabled, and the key table is capped at 10000 entries.
+- **Fixed-window rate limiting** — `/api/*` and `/v1/*` each get their own 60-requests-per-client-per-minute bucket; excess requests get `429` with `Retry-After`, which the UI turns into a countdown. `/v1/models` is a capability probe and is not counted, and repeated authentication failures keep returning `401` (with `Retry-After`) instead of masquerading as rate limiting. The key is the TCP peer address by default; `X-Forwarded-For` is ignored unless `TRUST_PROXY` is enabled, and the key table is capped at 10000 entries.
 - **Upload and text limits** — Request bodies are capped at `MAX_UPLOAD_MB` plus 1 MB of multipart overhead and rejected with `413`; text longer than `MAX_TEXT_CHARS` is rejected as well.
 - **Error redaction** — Upstream error details returned to clients are truncated to 200 characters, with configured keys and `sk-`-shaped tokens replaced by a placeholder.
 - **Hardening headers and rendering** — Every response carries `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, and `Referrer-Policy: no-referrer`; the CSP restricts scripts, connections, fonts, and form actions to the same origin, allows `data:` images, and permits inline styles. Server-provided text is rendered via `textContent` only.
@@ -589,6 +593,10 @@ LICENSE                   MIT
 </details>
 
 Build outputs `build/`, `dist/`, `*.spec`, and `.venv/` are ignored by `.gitignore` and are not part of the repository.
+
+### Known limitations
+
+- **The frontend timeout is a fallback, not a cancellation** — `app_config.request_timeout_ms` is fixed at 6 hours and only exists to cover the worst-case duration of chunked processing, so the page does not give up before the backend does. Clicking "Cancel" only stops the page from waiting; the server thread and the upstream request keep running and are still billed. To really stop backend work, refresh the page (or restart the process) and resubmit.
 
 ### FAQ
 

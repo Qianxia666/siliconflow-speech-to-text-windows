@@ -20,7 +20,8 @@
 
         // 服务端下发的运行参数；任何缺失/非法都回退内置默认值，绝不因配置问题中断 boot()。
         const APP_CONFIG_FALLBACK = Object.freeze({
-            request_timeout_ms: 320000,
+            // 仅兜底：与后端 FRONTEND_REQUEST_TIMEOUT_MS 一致（6 小时），覆盖多分块最坏耗时
+            request_timeout_ms: 21600000,
             max_upload_mb: 100,
             max_text_chars: 250000,
             rate_limit_per_minute: 60,
@@ -82,8 +83,8 @@
             Math.ceil(MAX_UPLOAD_BYTES / (1024 * 1024))
         );
         const MAX_TEXT_CHARS = readPositiveInt(body.dataset.maxTextChars, APP_CONFIG.max_text_chars);
-        // 超时不再硬编码：由服务端 app_config.request_timeout_ms 下发（后端已按 API_TIMEOUT_SECONDS
-        // 与 RETRY_ATTEMPTS 的累计耗时算出上限），前端提前放弃会让长任务被误杀。
+        // 超时不再硬编码：由服务端 app_config.request_timeout_ms 下发（后端取覆盖多分块
+        // 最坏耗时的 6 小时安全上限）。前端 abort 只是不再等待，服务端仍会继续跑。
         const REQUEST_TIMEOUT_MS = APP_CONFIG.request_timeout_ms;
         const COPY_FEEDBACK_MS = 2000;
 

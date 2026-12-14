@@ -55,23 +55,40 @@ def _config_root():
 _ENV_FILE_WARNINGS = []
 
 
+def _has_suspicious_text(text):
+    """True when a decoded ``.env`` body looks like a wrong-codec read.
+
+    NUL bytes or U+FFFD only show up when the bytes were not really text in the
+    codec we tried: UTF-16 saved files decode "successfully" as GBK with NULs,
+    and Big5 bytes can decode as GBK to replacement characters. Treating such a
+    body as valid would silently load garbage keys/values.
+    """
+    return "\x00" in text or "\ufffd" in text
+
+
 def _read_env_text(path):
     """Read the .env text, falling back to GBK for Notepad's "ANSI" save.
 
     Returns ``(text, encoding)``; ``text`` is ``None`` when neither UTF-8 nor
-    GBK can decode the file. ``encoding`` is ``None`` for UTF-8 input and the
-    fallback codec name otherwise.
+    GBK can decode the file, or when the decode looks like garbage (NUL /
+    replacement characters). ``encoding`` is ``None`` for UTF-8 input, the
+    fallback codec name otherwise, and ``"suspicious"`` for the garbage case.
     """
     try:
         with open(path, encoding="utf-8-sig") as handle:
-            return handle.read(), None
+            text = handle.read()
     except UnicodeDecodeError:
         pass
+    else:
+        return (None, "suspicious") if _has_suspicious_text(text) else (text, None)
     try:
         with open(path, encoding="gbk") as handle:
-            return handle.read(), "gbk"
+            text = handle.read()
     except UnicodeDecodeError:
         return None, None
+    if _has_suspicious_text(text):
+        return None, "suspicious"
+    return text, "gbk"
 
 
 def _load_dotenv(path):
@@ -85,10 +102,16 @@ def _load_dotenv(path):
         return
     if text is None:
         # 本函数在导入期执行，异常冒泡会让整个应用起不来，所以这里只记录告警。
-        _ENV_FILE_WARNINGS.append(
-            f"警告: 配置文件 {path} 既不是 UTF-8 也不是 GBK 编码，已忽略该文件。"
-            "请用 UTF-8 重新保存。"
-        )
+        if encoding == "suspicious":
+            _ENV_FILE_WARNINGS.append(
+                f"警告: 配置文件 {path} 解码后含 NUL 或替换字符，疑似编码不正确"
+                "（如 Big5/UTF-16 被误读），已忽略该文件。请用 UTF-8 重新保存。"
+            )
+        else:
+            _ENV_FILE_WARNINGS.append(
+                f"警告: 配置文件 {path} 既不是 UTF-8 也不是 GBK 编码，已忽略该文件。"
+                "请用 UTF-8 重新保存。"
+            )
         return
     if encoding:
         _ENV_FILE_WARNINGS.append(
@@ -108,6 +131,13 @@ def _load_dotenv(path):
         if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
             value = value[1:-1]
         if key and key not in os.environ:
+            if "\x00" in key or "\x00" in value:
+                # 含 NUL 的键值写进 os.environ 会让下游按 C 字符串截断，
+                # 与其静默变形，不如跳过并告警。
+                _ENV_FILE_WARNINGS.append(
+                    f"警告: 配置文件 {path} 中的键值含 NUL 字符，已跳过该项。"
+                )
+                continue
             os.environ[key] = value
 
 
@@ -209,10 +239,12 @@ RETRY_JITTER_SECONDS = 1
 SERVER_PORT = _positive_int_env("PORT", 5000, 1, 65535)
 
 # --- 前端请求契约 ---
-# 前端的等待上限必须覆盖后端整条重试链，否则会出现「后端还在重试、前端已放弃」的
-# 假失败。后端最坏耗时 ≈ 单次上游超时 × 重试次数 + 退避与网络余量（60s 常数项）；
-# 前端不再自带魔法数字，改为读取本值下发的 app_config.request_timeout_ms。
-FRONTEND_REQUEST_TIMEOUT_MS = (API_TIMEOUT_SECONDS * RETRY_ATTEMPTS + 60) * 1000
+# 前端等待上限只作兜底：长文本会分块串行/并发处理，整单耗时远超「单次上游超时 ×
+# 重试次数」这条单请求重试链（分块数 × 每块重试链）。若仍按单链计算，前端会在后端
+# 还在跑时 abort，用户看到假失败，而后端继续处理并照常计费（上游双倍扣费）。
+# 因此这里取一个覆盖最坏情况的安全上限（6 小时）。真正的取消只能由用户刷新页面
+# 完成 —— 前端 abort 只是不再等待响应，服务端线程不会因此停下。
+FRONTEND_REQUEST_TIMEOUT_MS = 6 * 60 * 60 * 1000
 
 # --- 暴露面防护配置（/api/* 无鉴权，需要限流 + 跨站来源拦截）---
 # 监听地址：默认只绑回环 127.0.0.1（/api/* 无鉴权，默认不对局域网开放）；需外部访问须显式设 HOST。
@@ -332,6 +364,10 @@ class FixedWindowRateLimiter:
 
 API_RATE_LIMITER = FixedWindowRateLimiter(RATE_LIMIT_PER_MINUTE)
 
+# /v1/* 使用独立计数桶：泄漏的 token 狂刷 /v1 不应该把同机的 UI（/api/*）一起打成
+# 429，两条暴露面各有各的额度。阈值仍由 RATE_LIMIT_PER_MINUTE 统一配置。
+V1_RATE_LIMITER = FixedWindowRateLimiter(RATE_LIMIT_PER_MINUTE)
+
 # /v1/* 的认证失败单独计数：连续猜 token 不该只受「请求次数」限流约束。
 AUTH_FAILURE_LIMIT_PER_MINUTE = 10
 AUTH_FAILURE_RATE_LIMITER = FixedWindowRateLimiter(AUTH_FAILURE_LIMIT_PER_MINUTE)
@@ -420,14 +456,22 @@ def _trusted_origin_hosts():
 
 
 def _trusted_origin_ports(host):
-    """Ports accepted for ``host``: the service's own port plus HTTP(S) defaults.
+    """Ports accepted for ``host``: the service's own port, plus HTTP(S) defaults.
 
     Comparing the whole origin (scheme+host+port) matters on a local machine:
     another page served from ``127.0.0.1:<other port>`` is a different origin
     and must not be able to spend this service's upstream quota.
+
+    80/443 are only trusted when this service itself listens on one of them --
+    on the default ``PORT=5000``, another local server on ``127.0.0.1:80`` is a
+    different origin (and a different program) and must be rejected. Deployments
+    behind a proxy on the default port can list ``host:80`` / ``host:443`` in
+    ``ALLOWED_ORIGIN_HOSTS`` explicitly.
     """
-    ports = _configured_origin_ports().get(host, set())
-    return ports | {SERVER_PORT, 80, 443}
+    ports = _configured_origin_ports().get(host, set()) | {SERVER_PORT}
+    if SERVER_PORT in (80, 443):
+        ports |= {80, 443}
+    return ports
 
 
 def _is_cross_site_origin(origin):
@@ -681,12 +725,17 @@ def _extract_api_error_message(response):
     return _truncate_detail(getattr(response, "text", ""))
 
 
-def _openai_error(message, status=400, error_type="invalid_request_error", code=None):
+def _openai_error(
+    message, status=400, error_type="invalid_request_error", code=None, headers=None
+):
     """Build an OpenAI-compatible error response so all API errors look the same."""
     error = {"message": message, "type": error_type}
     if code:
         error["code"] = code
-    return jsonify({"error": error}), status
+    response = jsonify({"error": error})
+    for key, value in (headers or {}).items():
+        response.headers[key] = value
+    return response, status
 
 
 def _is_valid_http_url(value):
@@ -884,11 +933,16 @@ class _BoundedResponse:
     def __init__(self, response, content):
         self.status_code = response.status_code
         self.headers = getattr(response, "headers", {})
+        # 尊重上游声明的字符集（requests 会从 Content-Type 解析），缺失时按 UTF-8。
+        self.encoding = getattr(response, "encoding", None) or "utf-8"
         self._content = content
 
     @property
     def text(self):
-        return self._content.decode("utf-8", "replace")
+        try:
+            return self._content.decode(self.encoding, "replace")
+        except LookupError:  # 上游声明了不存在的字符集
+            return self._content.decode("utf-8", "replace")
 
     def json(self):
         return json.loads(self.text)
@@ -1346,6 +1400,13 @@ def _perform_notes_generation(text_to_process):
     return {**result, "status_code": 502}
 
 
+class TranscriptionOutcome(NamedTuple):
+    """Upstream transcription plus the duration it reported (0 when absent)."""
+
+    text: str
+    duration: float
+
+
 def _transcribe_audio_file(audio_file):
     if not S2T_API_KEY:
         raise ServiceError("语音转录服务未配置 S2T_API_KEY", 503)
@@ -1460,7 +1521,14 @@ def _transcribe_audio_file(audio_file):
     transcription = data.get("text") if isinstance(data, dict) else None
     if not isinstance(transcription, str) or not transcription.strip():
         raise ServiceError("语音转录服务未能识别出有效文本", 502)
-    return transcription.strip()
+    duration = data.get("duration") if isinstance(data, dict) else None
+    if (
+        isinstance(duration, bool)
+        or not isinstance(duration, (int, float))
+        or duration < 0
+    ):
+        duration = 0.0
+    return TranscriptionOutcome(transcription.strip(), float(duration))
 
 
 # =============================================================
@@ -1585,8 +1653,12 @@ def check_openai_auth():
             "客户端指纹 %s 连续认证失败，已临时拒绝 /v1 请求",
             _client_key_fingerprint(client_key),
         )
-        return _too_many_requests(
-            retry_after, "Too many failed authentication attempts. Please retry later."
+        # 认证失败仍然是 401（不是限流语义的 429）：只是带上 Retry-After 让
+        # 客户端知道该等多久，不改变「凭据无效」这一事实。
+        return _openai_error(
+            "Too many failed authentication attempts. Please retry later.",
+            401,
+            headers={"Retry-After": str(retry_after)},
         )
     if not separator or scheme.lower() != "bearer" or not token.strip():
         return _openai_error("Authorization header is missing or invalid.", 401)
@@ -1624,9 +1696,12 @@ def guard_api_surface():
 
     ``/api/*`` is only called by the bundled web UI and carries no token auth,
     so without the origin guard any web page open in the user's browser could
-    POST here and spend the user's upstream API quota. Both surfaces share one
-    per-client limiter: ``/v1/*`` has token auth, but a leaked token must not
-    be able to drain upstream quota unbounded either.
+    POST here and spend the user's upstream API quota.
+
+    Each surface has its own per-client limiter: ``/v1/*`` has token auth, but a
+    leaked token must not be able to drain upstream quota unbounded either --
+    and it also must not starve the local UI of its own quota. ``/v1/models`` is
+    a pure capability probe that never reaches upstream, so it is not counted.
     """
     if not request.path.startswith(("/api/", "/v1/")):
         return None
@@ -1642,15 +1717,19 @@ def guard_api_surface():
             )
             return _api_error("跨站请求已被拒绝：/api/ 仅允许本机页面调用。", 403)
 
+    if request.path == "/v1/models":
+        return None
+
     if RATE_LIMIT_PER_MINUTE <= 0:
         return None
 
     client_key = _client_key()
-    retry_after = API_RATE_LIMITER.check(client_key)
+    surface = "/v1/" if request.path.startswith("/v1/") else "/api/"
+    limiter = V1_RATE_LIMITER if surface == "/v1/" else API_RATE_LIMITER
+    retry_after = limiter.check(client_key)
     if retry_after is None:
         return None
 
-    surface = "/v1/" if request.path.startswith("/v1/") else "/api/"
     LOGGER.warning(
         "客户端指纹 %s 触发 %s 限流（上限 %s 次/分钟）",
         _client_key_fingerprint(client_key),
@@ -1732,7 +1811,7 @@ def openai_audio_transcriptions():
         )
 
     try:
-        raw_transcription = _transcribe_audio_file(audio_file)
+        transcription = _transcribe_audio_file(audio_file)
     except ServiceError as exc:
         if exc.status_code in {400, 413}:
             error_type = "invalid_request_error"
@@ -1749,6 +1828,7 @@ def openai_audio_transcriptions():
                 }
             }
         ), exc.status_code
+    raw_transcription = transcription.text
 
     calibrated_text, opt_message, is_calibrated, _opt_skipped = (
         _perform_text_optimization(raw_transcription)
@@ -1789,6 +1869,18 @@ def openai_audio_transcriptions():
 
     if response_format == "text":
         return Response(final_response["text"], mimetype="text/plain")
+    if response_format == "verbose_json":
+        # 补齐 OpenAI Whisper verbose_json 的最小字段集，客户端不必再判空。
+        # 上游未返回时长时用 0；本服务不做分段，segments 固定为空数组。
+        return jsonify(
+            {
+                **final_response,
+                "task": "transcribe",
+                "language": "",
+                "duration": transcription.duration,
+                "segments": [],
+            }
+        )
     return jsonify(final_response)
 
 
@@ -1805,7 +1897,7 @@ def transcribe_and_optimize_audio():
 
     try:
         start_time = time.perf_counter()
-        raw_transcription = _transcribe_audio_file(audio_file)
+        raw_transcription = _transcribe_audio_file(audio_file).text
         elapsed = time.perf_counter() - start_time
         LOGGER.info("S2T 文本获取成功，耗时 %.2f 秒", elapsed)
     except ServiceError as exc:
@@ -1979,13 +2071,16 @@ class _StartupLogHandler(logging.Handler):
         self._stream_name = stream_name
 
     def emit(self, record):
-        # Windows 控制台默认代码页（GBK）编不出某些字符，emit 抛异常会直接让
-        # 启动段崩掉；logging 的约定是交给 handleError 处理而不是冒泡。
+        # 用流自身的编码（Windows 控制台默认 GBK）转义编不出的字符：直接 write 会抛
+        # UnicodeEncodeError，而交给 handleError 会把整条日志吞掉。backslashreplace
+        # 保证一定能写出，内容是转义形式而不是丢失。
+        stream = getattr(sys, self._stream_name)
+        text = self.format(record) + "\n"
+        encoding = getattr(stream, "encoding", None) or "gbk"
         try:
-            stream = getattr(sys, self._stream_name)
-            stream.write(self.format(record) + "\n")
+            stream.write(text.encode(encoding, "backslashreplace").decode(encoding))
             stream.flush()
-        except Exception:  # noqa: BLE001 - logging 约定：交 handleError，不冒泡
+        except (OSError, ValueError):  # 流已关闭等真实 I/O 故障，交回 logging 约定
             self.handleError(record)
 
 
@@ -2037,6 +2132,34 @@ def _port_is_open(host, port, timeout=0.5):
             return True
     except OSError:
         return False
+
+
+def _serves_this_service(host, port, timeout=1.5):
+    """True when ``host:port`` answers ``/healthz`` with this service's payload.
+
+    A successful TCP connect only proves *someone* listens there: another local
+    program on the same port would otherwise be mistaken for "already running",
+    and the browser would be pointed at an unrelated service. Only the health
+    payload identifies this app, so require a JSON object carrying ``status``
+    (or another known health field).
+    """
+    url = f"{_browser_url(host, port)}/healthz"
+    try:
+        response = requests.get(url, timeout=timeout)
+    except requests.exceptions.RequestException:
+        return False
+    if response.status_code != 200:
+        return False
+    try:
+        payload = response.json()
+    except ValueError:
+        return False
+    if not isinstance(payload, dict):
+        return False
+    return any(
+        field in payload
+        for field in ("status", "s2t_configured", "optimization_configured")
+    )
 
 
 if __name__ == "__main__":
@@ -2124,21 +2247,41 @@ if __name__ == "__main__":
         )
     local_url = _browser_url(HOST, SERVER_PORT)
     if _port_is_open(HOST, SERVER_PORT):
-        # 双击第二次启动时 serve() 会抛 SystemExit/traceback；先探测再给一句人话。
-        LOGGER.warning(
-            "警告: 端口 %s 已被占用，服务可能已在运行（%s）。"
-            "如非本程序占用，请修改 PORT 后重试。",
+        # 端口上确实有人在监听，但监听者未必是本程序：必须用 /healthz 的返回特征
+        # 区分「本服务已在运行」和「端口被别的程序占用」，否则会 exit 0 并把浏览器
+        # 打开到别人的服务上。
+        if _serves_this_service(HOST, SERVER_PORT):
+            LOGGER.warning(
+                "警告: 端口 %s 上已有本服务在运行（%s）。",
+                SERVER_PORT,
+                local_url,
+            )
+            if os.environ.get("S2T_NO_BROWSER") != "1":
+                LOGGER.info("正在打开已在运行的服务: %s", local_url)
+                webbrowser.open(local_url)
+            sys.exit(0)
+        LOGGER.error(
+            "错误: 端口 %s 已被其它程序占用（%s 的 /healthz 不是本服务），无法启动。"
+            "请修改 PORT 后重试。",
             SERVER_PORT,
             local_url,
         )
-        if os.environ.get("S2T_NO_BROWSER") != "1":
-            LOGGER.info("正在打开已在运行的服务: %s", local_url)
-            webbrowser.open(local_url)
-        sys.exit(0)
+        sys.exit(1)
     if os.environ.get("S2T_NO_BROWSER") != "1":
         LOGGER.info("正在打开浏览器: %s", local_url)
         browser_timer = threading.Timer(1.5, lambda: webbrowser.open(local_url))
         # 守护线程：用户关掉控制台时进程可以立即退出，不被定时器拖住。
         browser_timer.daemon = True
         browser_timer.start()
-    serve(app, host=HOST, port=SERVER_PORT)
+    try:
+        serve(app, host=HOST, port=SERVER_PORT)
+    except OSError as exc:
+        # probe → serve 之间存在 TOCTOU：探测时空闲的端口可能在 serve() 绑定前被
+        # 别的进程抢走，这里兜底成一句人话而不是扔 traceback。
+        LOGGER.error(
+            "错误: 无法监听 %s:%s（%s）。请修改 PORT 或关闭占用该端口的程序后重试。",
+            HOST,
+            SERVER_PORT,
+            exc,
+        )
+        sys.exit(1)

@@ -443,6 +443,44 @@ def test_extract_api_error_message_falls_back_to_text(load_app):
     assert module._extract_api_error_message(response) == "plain text failure"
 
 
+class _StreamedResponse:
+    """``stream=True`` 上游响应的最小替身，可声明字符集。"""
+
+    status_code = 200
+
+    def __init__(self, body, encoding=None):
+        self.headers = {}
+        self.encoding = encoding
+        self._body = body
+
+    def iter_content(self, chunk_size=8192):
+        yield self._body
+
+    def close(self):
+        pass
+
+
+def test_bounded_response_decodes_with_the_upstream_encoding(load_app):
+    """上游声明 GBK 时不得硬按 UTF-8 解码，否则中文会变成替换字符。"""
+    module = load_app()
+
+    bounded = module._bounded_upstream_response(
+        _StreamedResponse("中文错误详情".encode("gbk"), encoding="gbk")
+    )
+
+    assert bounded.text == "中文错误详情"
+
+
+def test_bounded_response_defaults_to_utf8_without_encoding(load_app):
+    module = load_app()
+
+    bounded = module._bounded_upstream_response(
+        _StreamedResponse("中文".encode(), encoding=None)
+    )
+
+    assert bounded.text == "中文"
+
+
 def test_validate_text_carries_status_code(load_app):
     module = load_app(MAX_TEXT_CHARS=1000)
 
