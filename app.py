@@ -1089,6 +1089,7 @@ def _reduce_text_fragments(
     if not pending:
         return {"status": "error", "message": f"{operation}没有可处理的内容"}
 
+    previous_count = len(pending)
     for level in range(1, max_levels + 1):
         combined = "\n\n".join(pending)
         batches = [
@@ -1116,6 +1117,14 @@ def _reduce_text_fragments(
         pending = [result["content"] for result in results]
         if len(pending) == 1:
             return {"status": "success", "content": pending[0]}
+        if len(pending) >= previous_count:
+            # 每层都会按 CHUNK_TARGET_SIZE 重新切分：若模型输出与输入相当，
+            # 批次数不会下降，跑满 max_levels 只是成倍消耗上游调用后仍然失败。
+            return {
+                "status": "error",
+                "message": f"{operation}文本过长，归并在第 {level} 层无法收敛，请缩短内容后重试",
+            }
+        previous_count = len(pending)
 
     return {
         "status": "error",
@@ -1721,10 +1730,13 @@ def guard_api_surface():
     if request.path.startswith("/api/") and request.method == "POST":
         origin = request.headers.get("Origin")
         if _is_cross_site_origin(origin):
+            # waitress 会把 %0A 解码成真换行写进 PATH_INFO：不转义就等于允许
+            # 攻击者在控制台里伪造独立的日志行。
+            safe_path = request.path.replace("\r", "\\r").replace("\n", "\\n")
             LOGGER.warning(
                 "已拦截跨站 %s %s 请求（Origin=%s）",
                 request.method,
-                request.path,
+                safe_path,
                 origin,
             )
             return _api_error("跨站请求已被拒绝：/api/ 仅允许本机页面调用。", 403)
@@ -2010,6 +2022,10 @@ def request_entity_too_large(_error):
                 }
             }
         ), 413
+    if request.path.startswith("/api/"):
+        # 文本接口的超限来源是 JSON 正文/待处理文本，不是音频文件；
+        # 沿用「上传文件过大」会把用户引向错误的方向。
+        return jsonify({"error": "请求体或文本过长，请缩短后重试"}), 413
     return jsonify({"error": f"上传文件过大，最大支持 {MAX_UPLOAD_MB} MB"}), 413
 
 
