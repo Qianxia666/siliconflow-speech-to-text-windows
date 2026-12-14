@@ -222,6 +222,9 @@ API_TIMEOUT_SECONDS = _positive_int_env("API_TIMEOUT_SECONDS", 300, 5, 1800)
 RETRY_BACKOFF_SECONDS = _positive_int_env("RETRY_BACKOFF_SECONDS", 2, 1, 60)
 MAX_UPLOAD_MB = _positive_int_env("MAX_UPLOAD_MB", 100, 1, 1024)
 MAX_UPLOAD_BYTES = MAX_UPLOAD_MB * 1024 * 1024
+# /v1 是 OpenAI 兼容面：file_too_large 的文案必须始终一致，否则「刚好超过
+# 单文件上限」（视图抛出）与「超过请求体上限」（413 handler）会给出两种语言。
+OPENAI_FILE_TOO_LARGE_MESSAGE = f"Uploaded file exceeds the {MAX_UPLOAD_MB} MB limit."
 MAX_TEXT_CHARS = _positive_int_env("MAX_TEXT_CHARS", 250000, 1000, 5000000)
 MULTIPART_OVERHEAD_BYTES = 1024 * 1024
 # JSON 请求体上限按字符数估算：\uXXXX 转义后每字符最多 6 字节，取 8 字节并留固定余量，
@@ -738,6 +741,28 @@ def _openai_error(
     return response, status
 
 
+def _escape_log_text(value, limit: int | None = None):
+    """Escape client/upstream text before it reaches stderr.
+
+    CR/LF alone is not enough: ESC/VT/FF can drive ANSI sequences (or fake a
+    line break) in whatever renders the console log.
+    """
+    text = str(value or "")
+    if limit is not None:
+        text = text[:limit]
+    escaped = []
+    for char in text:
+        if char == "\r":
+            escaped.append("\\r")
+        elif char == "\n":
+            escaped.append("\\n")
+        elif char.isprintable():
+            escaped.append(char)
+        else:
+            escaped.append(f"\\x{ord(char):02x}")
+    return "".join(escaped)
+
+
 def _is_valid_http_url(value):
     if not isinstance(value, str) or not value.strip():
         return False
@@ -747,6 +772,9 @@ def _is_valid_http_url(value):
     try:
         parsed = urlparse(candidate)
         hostname = parsed.hostname
+        # urlparse 只在读取 .port 时才校验端口：不碰它的话
+        # https://host:99999 会被当成可用配置，用户每次调用都要重试后失败。
+        _ = parsed.port
     except ValueError:
         return False
     return parsed.scheme.lower() in {"http", "https"} and bool(hostname)
@@ -1277,7 +1305,8 @@ def _perform_text_optimization(raw_text_to_optimize):
     if failed_chunks:
         first_error_message = failed_chunks[0]["message"]
         LOGGER.warning(
-            "校准过程中有块处理失败，回退到原始文本。失败原因: %s", first_error_message
+            "校准过程中有块处理失败，回退到原始文本。失败原因: %s",
+            _escape_log_text(first_error_message),
         )
         return OptimizationOutcome(
             raw_text_to_optimize,
@@ -1729,14 +1758,23 @@ def guard_api_surface():
     if request.path.startswith("/api/") and request.method == "POST":
         origin = request.headers.get("Origin")
         if _is_cross_site_origin(origin):
+            # 跨站拒绝在这里直接 return：不补一次限流，拒绝路径就能绕过下面的
+            # 限流器无限写 WARNING 日志。
+            if RATE_LIMIT_PER_MINUTE > 0:
+                retry_after = API_RATE_LIMITER.check(_client_key())
+                if retry_after is not None:
+                    return _too_many_requests(
+                        retry_after, f"请求过于频繁，请在 {retry_after} 秒后重试。"
+                    )
             # waitress 会把 %0A 解码成真换行写进 PATH_INFO：不转义就等于允许
-            # 攻击者在控制台里伪造独立的日志行。
-            safe_path = request.path.replace("\r", "\\r").replace("\n", "\\n")
+            # 攻击者在控制台里伪造独立的日志行。Origin 同样是客户端原文。
+            safe_path = _escape_log_text(request.path, limit=120)
+            safe_origin = _escape_log_text(origin, limit=120)
             LOGGER.warning(
                 "已拦截跨站 %s %s 请求（Origin=%s）",
                 request.method,
                 safe_path,
-                origin,
+                safe_origin,
             )
             return _api_error("跨站请求已被拒绝：/api/ 仅允许本机页面调用。", 403)
 
@@ -1842,10 +1880,12 @@ def openai_audio_transcriptions():
         else:
             error_type = "upstream_error"
             error_code = "s2t_failed"
+        # 超过单文件上限时视图抛的是中文文案；/v1 与 413 handler 必须是同一条英文。
+        message = OPENAI_FILE_TOO_LARGE_MESSAGE if exc.status_code == 413 else str(exc)
         return jsonify(
             {
                 "error": {
-                    "message": str(exc),
+                    "message": message,
                     "type": error_type,
                     "code": error_code,
                 }
@@ -1927,13 +1967,13 @@ def transcribe_and_optimize_audio():
         elapsed = time.perf_counter() - start_time
         LOGGER.info("S2T 文本获取成功，耗时 %.2f 秒", elapsed)
     except ServiceError as exc:
-        LOGGER.warning("转写失败: %s", exc)
+        LOGGER.warning("转写失败: %s", _escape_log_text(exc))
         return jsonify({"error": str(exc)}), exc.status_code
 
     final_transcription, opt_message, is_calibrated, opt_skipped = (
         _perform_text_optimization(raw_transcription)
     )
-    LOGGER.info("文本优化完成: %s", opt_message)
+    LOGGER.info("文本优化完成: %s", _escape_log_text(opt_message))
 
     if is_calibrated:
         final_status_message = "转录完成，校准成功！"
@@ -2015,7 +2055,7 @@ def request_entity_too_large(_error):
         return jsonify(
             {
                 "error": {
-                    "message": f"Uploaded file exceeds the {MAX_UPLOAD_MB} MB limit.",
+                    "message": OPENAI_FILE_TOO_LARGE_MESSAGE,
                     "type": "invalid_request_error",
                     "code": "file_too_large",
                 }
