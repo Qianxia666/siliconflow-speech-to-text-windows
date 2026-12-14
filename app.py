@@ -1,10 +1,13 @@
 import hashlib
 import hmac
 import ipaddress
+import json
 import logging
 import math
 import os
+import random
 import re
+import socket
 import sys
 import threading
 import time
@@ -34,7 +37,9 @@ def _is_frozen():
 def _resource_root():
     """Directory that contains bundled resources (templates/static)."""
     if _is_frozen():
-        return getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(sys.executable)))
+        return getattr(
+            sys, "_MEIPASS", os.path.dirname(os.path.abspath(sys.executable))
+        )
     return os.path.dirname(os.path.abspath(__file__))
 
 
@@ -45,36 +50,65 @@ def _config_root():
     return os.path.dirname(os.path.abspath(__file__))
 
 
+# .env 在导入期读取，此时日志 handler 还没装配（见 _configure_startup_logging）。
+# 告警先攒起来，等启动段真正开始写日志时再统一打印到 stderr 横幅里。
+_ENV_FILE_WARNINGS = []
+
+
+def _read_env_text(path):
+    """Read the .env text, falling back to GBK for Notepad's "ANSI" save.
+
+    Returns ``(text, encoding)``; ``text`` is ``None`` when neither UTF-8 nor
+    GBK can decode the file. ``encoding`` is ``None`` for UTF-8 input and the
+    fallback codec name otherwise.
+    """
+    try:
+        with open(path, encoding="utf-8-sig") as handle:
+            return handle.read(), None
+    except UnicodeDecodeError:
+        pass
+    try:
+        with open(path, encoding="gbk") as handle:
+            return handle.read(), "gbk"
+    except UnicodeDecodeError:
+        return None, None
+
+
 def _load_dotenv(path):
     """Load KEY=VALUE pairs from a .env file without overriding real env vars."""
     if not os.path.isfile(path):
         return
     try:
-        with open(path, encoding="utf-8-sig") as handle:
-            for raw_line in handle:
-                line = raw_line.strip()
-                if not line or line.startswith("#") or "=" not in line:
-                    continue
-                key, value = line.split("=", 1)
-                key = key.strip()
-                if key.startswith("export "):
-                    key = key[len("export ") :].strip()
-                value = value.strip()
-                if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
-                    value = value[1:-1]
-                if key and key not in os.environ:
-                    os.environ[key] = value
-    except UnicodeDecodeError as exc:
-        # Windows 记事本「另存为 ANSI」会把 .env 写成 GBK，此时 utf-8-sig 解码
-        # 会抛 UnicodeDecodeError（不是 OSError）。这里必须吞掉：本函数在导入期
-        # 执行，异常冒泡会让整个应用起不来，用户只看到一段 traceback。
-        LOGGER.warning(
-            "配置文件 %s 不是 UTF-8 编码（%s），已忽略该文件。请用 UTF-8 重新保存。",
-            path,
-            exc.reason,
-        )
+        text, encoding = _read_env_text(path)
     except OSError as exc:
-        LOGGER.warning("读取配置文件 %s 失败: %s", path, exc)
+        _ENV_FILE_WARNINGS.append(f"警告: 读取配置文件 {path} 失败: {exc}")
+        return
+    if text is None:
+        # 本函数在导入期执行，异常冒泡会让整个应用起不来，所以这里只记录告警。
+        _ENV_FILE_WARNINGS.append(
+            f"警告: 配置文件 {path} 既不是 UTF-8 也不是 GBK 编码，已忽略该文件。"
+            "请用 UTF-8 重新保存。"
+        )
+        return
+    if encoding:
+        _ENV_FILE_WARNINGS.append(
+            f"警告: 配置文件 {path} 不是 UTF-8 编码（检测为 GBK），已按 GBK 读取；"
+            "建议用 UTF-8 重新保存。"
+        )
+
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        if key.startswith("export "):
+            key = key[len("export ") :].strip()
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+            value = value[1:-1]
+        if key and key not in os.environ:
+            os.environ[key] = value
 
 
 # Windows 打包版：优先读取 exe 同目录下的 .env，方便双击运行时配置 API Key。
@@ -160,6 +194,18 @@ MAX_UPLOAD_MB = _positive_int_env("MAX_UPLOAD_MB", 100, 1, 1024)
 MAX_UPLOAD_BYTES = MAX_UPLOAD_MB * 1024 * 1024
 MAX_TEXT_CHARS = _positive_int_env("MAX_TEXT_CHARS", 250000, 1000, 5000000)
 MULTIPART_OVERHEAD_BYTES = 1024 * 1024
+# JSON 请求体上限按字符数估算：\uXXXX 转义后每字符最多 6 字节，取 8 字节并留固定余量，
+# 以便在校验文本长度之前就拒绝畸形的大体积请求体。
+JSON_BODY_BYTES_PER_CHAR = 8
+JSON_BODY_SLACK_BYTES = 64 * 1024
+# 需要预检 JSON 正文体积的接口：这些正文在视图里才解析，超限请求在读入前即被拒绝。
+JSON_BODY_PATHS = frozenset({"/api/recalibrate", "/api/summarize", "/api/generatenote"})
+# 上游响应体读取上限：防止异常上游/代理把内存打满。
+MAX_UPSTREAM_RESPONSE_BYTES = 20 * 1024 * 1024
+# 上游 Retry-After 的等待上限：超过这个秒数就不等了，直接降级/失败。
+MAX_RETRY_AFTER_SECONDS = 60
+# 指数退避的抖动上限，避免多处并发重试在同一时刻齐步冲击上游。
+RETRY_JITTER_SECONDS = 1
 SERVER_PORT = _positive_int_env("PORT", 5000, 1, 65535)
 
 # --- 前端请求契约 ---
@@ -286,26 +332,78 @@ class FixedWindowRateLimiter:
 
 API_RATE_LIMITER = FixedWindowRateLimiter(RATE_LIMIT_PER_MINUTE)
 
+# /v1/* 的认证失败单独计数：连续猜 token 不该只受「请求次数」限流约束。
+AUTH_FAILURE_LIMIT_PER_MINUTE = 10
+AUTH_FAILURE_RATE_LIMITER = FixedWindowRateLimiter(AUTH_FAILURE_LIMIT_PER_MINUTE)
+
 # 允许从浏览器跨站之外发起的本机来源；0.0.0.0/:: 属于通配监听地址，不是可用主机名。
 _WILDCARD_LISTEN_HOSTS = {"0.0.0.0", "::", "*"}
 _LOOPBACK_ORIGIN_HOSTS = {"127.0.0.1", "localhost", "::1"}
+
+
+def _origin_host(origin):
+    """Best-effort host extraction from an ``Origin`` header; never raises."""
+    try:
+        parsed = urlparse(origin)
+    except ValueError:
+        return None
+    return parsed.hostname.lower() if parsed.hostname else None
+
+
+def _split_origin_entry(entry):
+    """Split an ``ALLOWED_ORIGIN_HOSTS`` entry into ``(host, port)``.
+
+    Accepts ``host``, ``host:port``, ``[ipv6]`` and ``[ipv6]:port``. A malformed
+    port degrades to "host only" instead of disabling the whole entry.
+    """
+    entry = (entry or "").strip().lower()
+    if not entry:
+        return None
+    if entry.startswith("["):
+        host, _, rest = entry[1:].partition("]")
+        port_text = rest[1:] if rest.startswith(":") else ""
+    elif entry.count(":") == 1:
+        host, _, port_text = entry.partition(":")
+    else:
+        host, port_text = entry, ""
+    if not host:
+        return None
+    if not port_text:
+        return host, None
+    try:
+        port = int(port_text)
+    except ValueError:
+        return host, None
+    if not 0 < port <= 65535:
+        return host, None
+    return host, port
+
+
+def _configured_origin_ports():
+    """Explicit host→ports map from ``ALLOWED_ORIGIN_HOSTS`` (e.g. host:8443)."""
+    ports = {}
+    for entry in (_text_env("ALLOWED_ORIGIN_HOSTS") or "").split(","):
+        parsed = _split_origin_entry(entry)
+        if parsed and parsed[1]:
+            ports.setdefault(parsed[0], set()).add(parsed[1])
+    return ports
 
 
 def _trusted_origin_hosts():
     """Hosts allowed to POST to ``/api/*`` from a browser.
 
     Loopback, the configured ``HOST``, and any host listed in
-    ``ALLOWED_ORIGIN_HOSTS`` (comma separated).
+    ``ALLOWED_ORIGIN_HOSTS`` (comma separated, optional ``:port`` suffix).
 
     When ``HOST`` is a wildcard (0.0.0.0/::), a request host is trusted only if
     it is an IP literal: LAN access by IP keeps working, while a DNS-rebinding
     page (which always presents a domain name) is still rejected.
     """
     hosts = set(_LOOPBACK_ORIGIN_HOSTS)
-    for host in (_text_env("ALLOWED_ORIGIN_HOSTS") or "").split(","):
-        host = host.strip().strip("[]").lower()
-        if host:
-            hosts.add(host)
+    for entry in (_text_env("ALLOWED_ORIGIN_HOSTS") or "").split(","):
+        parsed = _split_origin_entry(entry)
+        if parsed:
+            hosts.add(parsed[0])
     listen_host = (HOST or "").strip().strip("[]").lower()
     if listen_host and listen_host not in _WILDCARD_LISTEN_HOSTS:
         hosts.add(listen_host)
@@ -321,28 +419,41 @@ def _trusted_origin_hosts():
     return hosts
 
 
-def _origin_host(origin):
-    """Best-effort host extraction from an ``Origin`` header; never raises."""
-    try:
-        parsed = urlparse(origin)
-    except ValueError:
-        return None
-    return parsed.hostname.lower() if parsed.hostname else None
+def _trusted_origin_ports(host):
+    """Ports accepted for ``host``: the service's own port plus HTTP(S) defaults.
+
+    Comparing the whole origin (scheme+host+port) matters on a local machine:
+    another page served from ``127.0.0.1:<other port>`` is a different origin
+    and must not be able to spend this service's upstream quota.
+    """
+    ports = _configured_origin_ports().get(host, set())
+    return ports | {SERVER_PORT, 80, 443}
 
 
 def _is_cross_site_origin(origin):
-    """True when ``Origin`` names a host this service does not serve.
+    """True when ``Origin`` names an origin this service does not serve.
 
     A missing ``Origin`` (curl, scripts, same-origin GET) is not cross-site.
     ``Origin: null`` (file://, sandboxed iframe) cannot be attributed to a
-    trusted page and is therefore treated as cross-site.
+    trusted page and is therefore treated as cross-site. The comparison covers
+    scheme-default port resolution, so ``http://host:1234`` is rejected even
+    when ``host`` itself is trusted.
     """
     if not origin:
         return False
-    host = _origin_host(origin)
+    try:
+        parsed = urlparse(origin)
+        host = parsed.hostname.lower() if parsed.hostname else None
+        port = parsed.port
+    except ValueError:
+        return True
     if host is None:
         return True
-    return host not in _trusted_origin_hosts()
+    if port is None:
+        port = 443 if parsed.scheme.lower() == "https" else 80
+    if host not in _trusted_origin_hosts():
+        return True
+    return port not in _trusted_origin_ports(host)
 
 
 def _client_key():
@@ -592,6 +703,26 @@ def _is_valid_http_url(value):
     return parsed.scheme.lower() in {"http", "https"} and bool(hostname)
 
 
+def _url_for_log(value):
+    """Render a URL safe to log: no userinfo, query string or fragment.
+
+    Some providers carry credentials in the query string; such URLs must not
+    end up in the console window or a bug report.
+    """
+    if not isinstance(value, str) or not value.strip():
+        return "<invalid-url>"
+    try:
+        parsed = urlparse(value.strip())
+        host = parsed.hostname or ""
+        port = parsed.port
+    except ValueError:
+        return "<invalid-url>"
+    if not parsed.scheme or not host:
+        return "<invalid-url>"
+    netloc = f"{host}:{port}" if port else host
+    return f"{parsed.scheme}://{netloc}{parsed.path or ''}"
+
+
 def _opt_configuration_error(model, feature_name):
     missing = []
     if not OPT_API_KEY:
@@ -696,9 +827,89 @@ def _validate_text(value, description):
     return value
 
 
-def _retry_delay(attempt):
-    """Return the linear retry delay after a zero-based failed attempt."""
-    return RETRY_BACKOFF_SECONDS * (attempt + 1)
+def _retry_after_seconds(response):
+    """Read ``Retry-After`` (delta-seconds form) from an upstream response."""
+    headers = getattr(response, "headers", None)
+    if not headers:
+        return None
+    try:
+        raw_value = headers.get("Retry-After")
+    except (AttributeError, TypeError):
+        return None
+    if raw_value is None:
+        return None
+    try:
+        seconds = int(str(raw_value).strip())
+    except (TypeError, ValueError):
+        return None
+    if seconds < 0:
+        return None
+    return min(seconds, MAX_RETRY_AFTER_SECONDS)
+
+
+def _retry_delay(attempt, response=None):
+    """Return the delay after a zero-based failed attempt.
+
+    A ``Retry-After`` hint from the upstream wins (capped at
+    ``MAX_RETRY_AFTER_SECONDS``); otherwise back off exponentially with a small
+    jitter so parallel chunks do not retry in lockstep.
+    """
+    retry_after = _retry_after_seconds(response)
+    if retry_after is not None:
+        return retry_after
+    delay = RETRY_BACKOFF_SECONDS * (2**attempt) + random.uniform(
+        0, RETRY_JITTER_SECONDS
+    )
+    return min(delay, MAX_RETRY_AFTER_SECONDS)
+
+
+def _close_upstream_response(response):
+    """Release a streamed upstream connection; never raise."""
+    close = getattr(response, "close", None)
+    if callable(close):
+        try:
+            close()
+        except Exception:  # 关闭失败不该覆盖真正的错误
+            LOGGER.debug("关闭上游响应失败", exc_info=True)
+
+
+class _BoundedResponse:
+    """Snapshot of a streamed upstream body, capped to a byte budget.
+
+    ``requests`` is called with ``stream=True`` so the body is only read when
+    this wrapper is built; ``json()``/``text`` keep the interface the parsing
+    helpers expect.
+    """
+
+    def __init__(self, response, content):
+        self.status_code = response.status_code
+        self.headers = getattr(response, "headers", {})
+        self._content = content
+
+    @property
+    def text(self):
+        return self._content.decode("utf-8", "replace")
+
+    def json(self):
+        return json.loads(self.text)
+
+
+def _bounded_upstream_response(response, max_bytes=None):
+    """Read at most ``max_bytes`` from ``response``; ``None`` when it overflows."""
+    limit = MAX_UPSTREAM_RESPONSE_BYTES if max_bytes is None else max_bytes
+    chunks = []
+    total = 0
+    try:
+        for chunk in response.iter_content(chunk_size=64 * 1024):
+            if not chunk:
+                continue
+            total += len(chunk)
+            if total > limit:
+                return None
+            chunks.append(chunk)
+    finally:
+        _close_upstream_response(response)
+    return _BoundedResponse(response, b"".join(chunks))
 
 
 def _parse_chat_content(response):
@@ -725,34 +936,44 @@ def _request_chat_completion(messages, model, temperature, operation):
     error_message = "未知错误"
 
     for attempt in range(RETRY_ATTEMPTS):
+        response = None
         try:
             response = requests.post(
                 OPT_API_URL,
                 headers=headers,
                 json=payload,
                 timeout=API_TIMEOUT_SECONDS,
+                stream=True,
             )
         except requests.exceptions.Timeout:
             error_message = "请求超时"
         except requests.exceptions.RequestException as exc:
             error_message = f"网络连接错误: {type(exc).__name__}"
         else:
-            if _is_success_status(response.status_code):
-                content = _parse_chat_content(response)
-                if content:
-                    return {"status": "success", "content": content}
-                error_message = f"{operation}API返回空内容或格式无效"
+            try:
+                bounded = _bounded_upstream_response(response)
+            except requests.exceptions.RequestException as exc:
+                error_message = f"网络连接错误: {type(exc).__name__}"
             else:
-                error_message = (
-                    f"API错误 {response.status_code}: "
-                    f"{_extract_api_error_message(response)}"
-                )
-                if response.status_code not in RETRYABLE_STATUS_CODES:
-                    return {"status": "error", "message": error_message}
+                if bounded is None:
+                    return {"status": "error", "message": "上游响应过大"}
+                response = bounded
+                if _is_success_status(response.status_code):
+                    content = _parse_chat_content(response)
+                    if content:
+                        return {"status": "success", "content": content}
+                    error_message = f"{operation}API返回空内容或格式无效"
+                else:
+                    error_message = (
+                        f"API错误 {response.status_code}: "
+                        f"{_extract_api_error_message(response)}"
+                    )
+                    if response.status_code not in RETRYABLE_STATUS_CODES:
+                        return {"status": "error", "message": error_message}
 
         if attempt == RETRY_ATTEMPTS - 1:
             return {"status": "error", "message": error_message}
-        time.sleep(_retry_delay(attempt))
+        time.sleep(_retry_delay(attempt, response))
 
     return {"status": "error", "message": error_message}
 
@@ -960,14 +1181,14 @@ def _perform_text_optimization(raw_text_to_optimize):
         LOGGER.info("文本较短，直接进行单次校准...")
         result = _optimize_chunk_with_retry({"text": raw_text_to_optimize})
         if result["status"] == "success":
-            return OptimizationOutcome(result["content"], "校准成功！", is_calibrated=True)
+            return OptimizationOutcome(
+                result["content"], "校准成功！", is_calibrated=True
+            )
         return OptimizationOutcome(
             raw_text_to_optimize, f"校准失败 ({result['message']})", is_calibrated=False
         )
 
-    LOGGER.info(
-        "文本过长(%s字)，启动分块并发校准...", len(raw_text_to_optimize)
-    )
+    LOGGER.info("文本过长(%s字)，启动分块并发校准...", len(raw_text_to_optimize))
     chunks = _split_text_intelligently(
         raw_text_to_optimize, chunk_size=CHUNK_TARGET_SIZE
     )
@@ -985,7 +1206,9 @@ def _perform_text_optimization(raw_text_to_optimize):
             "校准过程中有块处理失败，回退到原始文本。失败原因: %s", first_error_message
         )
         return OptimizationOutcome(
-            raw_text_to_optimize, f"校准失败 ({first_error_message})", is_calibrated=False
+            raw_text_to_optimize,
+            f"校准失败 ({first_error_message})",
+            is_calibrated=False,
         )
 
     full_optimized_text = "".join([res["content"] for res in processed_results])
@@ -1179,6 +1402,7 @@ def _transcribe_audio_file(audio_file):
                 data=payload,
                 headers=headers,
                 timeout=API_TIMEOUT_SECONDS,
+                stream=True,
             )
             last_exception = None
         except requests.exceptions.Timeout as exc:
@@ -1190,15 +1414,27 @@ def _transcribe_audio_file(audio_file):
             )
             last_cause = exc
         else:
-            if _is_success_status(response.status_code):
-                break
-            if response.status_code not in RETRYABLE_STATUS_CODES:
-                break
+            try:
+                bounded = _bounded_upstream_response(response)
+            except requests.exceptions.RequestException as exc:
+                response = None
+                last_exception = ServiceError(
+                    f"读取语音转录服务响应失败: {type(exc).__name__}", 502
+                )
+                last_cause = exc
+            else:
+                if bounded is None:
+                    raise ServiceError("上游响应过大", 502)
+                response = bounded
+                if _is_success_status(response.status_code):
+                    break
+                if response.status_code not in RETRYABLE_STATUS_CODES:
+                    break
 
         if initial_position is None:
             break
         if attempt < RETRY_ATTEMPTS - 1:
-            time.sleep(_retry_delay(attempt))
+            time.sleep(_retry_delay(attempt, response))
 
     if response is None:
         if last_exception is not None:
@@ -1319,29 +1555,43 @@ def add_security_headers(response):
 # =============================================================
 @app.before_request
 def check_openai_auth():
-    if request.path.startswith("/v1/"):
-        if not API_ACCESS_TOKEN:
-            LOGGER.warning(
-                "API 被调用，但环境变量 API_ACCESS_TOKEN 未设置，已拒绝访问。"
-            )
-            return _openai_error(
-                "API access is not configured on the server.",
-                503,
-                "server_error",
-            )
-        auth_header = request.headers.get("Authorization", "")
-        scheme, separator, token = auth_header.partition(" ")
-        if not separator or scheme.lower() != "bearer" or not token.strip():
-            return _openai_error(
-                "Authorization header is missing or invalid.", 401
-            )
-        if not hmac.compare_digest(
+    if not request.path.startswith("/v1/"):
+        return None
+    if not API_ACCESS_TOKEN:
+        LOGGER.warning("API 被调用，但环境变量 API_ACCESS_TOKEN 未设置，已拒绝访问。")
+        return _openai_error(
+            "API access is not configured on the server.",
+            503,
+            "server_error",
+        )
+    client_key = _client_key()
+    auth_header = request.headers.get("Authorization", "")
+    scheme, separator, token = auth_header.partition(" ")
+    if (
+        separator
+        and scheme.lower() == "bearer"
+        and token.strip()
+        and hmac.compare_digest(
             token.strip().encode("utf-8", "surrogatepass"),
             API_ACCESS_TOKEN.encode("utf-8", "surrogatepass"),
-        ):
-            LOGGER.warning("/v1 请求使用了无效的 API token")
-            return _openai_error("Incorrect API key provided.", 401)
-    return None
+        )
+    ):
+        return None
+
+    # 只把失败计入独立计数器：正确 token 永远不受失败次数影响。
+    retry_after = AUTH_FAILURE_RATE_LIMITER.check(client_key)
+    if retry_after is not None:
+        LOGGER.warning(
+            "客户端指纹 %s 连续认证失败，已临时拒绝 /v1 请求",
+            _client_key_fingerprint(client_key),
+        )
+        return _too_many_requests(
+            retry_after, "Too many failed authentication attempts. Please retry later."
+        )
+    if not separator or scheme.lower() != "bearer" or not token.strip():
+        return _openai_error("Authorization header is missing or invalid.", 401)
+    LOGGER.warning("/v1 请求使用了无效的 API token")
+    return _openai_error("Incorrect API key provided.", 401)
 
 
 def _api_error(message, status_code, headers=None):
@@ -1357,19 +1607,31 @@ def _api_error(message, status_code, headers=None):
     return response
 
 
+def _too_many_requests(retry_after, message):
+    """Build a 429 with ``Retry-After``; the envelope follows the API surface."""
+    if request.path.startswith("/v1/"):
+        response, status = _openai_error(message, 429, "rate_limit_error")
+    else:
+        response = _api_error(message, 429)
+        status = 429
+    response.headers["Retry-After"] = str(retry_after)
+    return response, status
+
+
 @app.before_request
 def guard_api_surface():
-    """Rate-limit and cross-site guard the unauthenticated ``/api/*`` surface.
+    """Rate-limit and cross-site guard the exposed ``/api/*`` and ``/v1/*``.
 
     ``/api/*`` is only called by the bundled web UI and carries no token auth,
-    so without this guard any web page open in the user's browser could POST
-    here and spend the user's upstream API quota. ``/v1/*`` keeps relying on
-    ``API_ACCESS_TOKEN`` instead.
+    so without the origin guard any web page open in the user's browser could
+    POST here and spend the user's upstream API quota. Both surfaces share one
+    per-client limiter: ``/v1/*`` has token auth, but a leaked token must not
+    be able to drain upstream quota unbounded either.
     """
-    if not request.path.startswith("/api/"):
+    if not request.path.startswith(("/api/", "/v1/")):
         return None
 
-    if request.method == "POST":
+    if request.path.startswith("/api/") and request.method == "POST":
         origin = request.headers.get("Origin")
         if _is_cross_site_origin(origin):
             LOGGER.warning(
@@ -1378,9 +1640,7 @@ def guard_api_surface():
                 request.path,
                 origin,
             )
-            return _api_error(
-                "跨站请求已被拒绝：/api/ 仅允许本机页面调用。", 403
-            )
+            return _api_error("跨站请求已被拒绝：/api/ 仅允许本机页面调用。", 403)
 
     if RATE_LIMIT_PER_MINUTE <= 0:
         return None
@@ -1390,16 +1650,38 @@ def guard_api_surface():
     if retry_after is None:
         return None
 
+    surface = "/v1/" if request.path.startswith("/v1/") else "/api/"
     LOGGER.warning(
-        "客户端指纹 %s 触发 /api/ 限流（上限 %s 次/分钟）",
+        "客户端指纹 %s 触发 %s 限流（上限 %s 次/分钟）",
         _client_key_fingerprint(client_key),
+        surface,
         RATE_LIMIT_PER_MINUTE,
     )
-    return _api_error(
-        f"请求过于频繁，请在 {retry_after} 秒后重试。",
-        429,
-        {"Retry-After": str(retry_after)},
+    if surface == "/v1/":
+        return _too_many_requests(retry_after, "Too many requests. Please retry later.")
+    return _too_many_requests(
+        retry_after, f"请求过于频繁，请在 {retry_after} 秒后重试。"
     )
+
+
+@app.before_request
+def limit_json_request_body():
+    """Bound JSON bodies for text endpoints before Flask buffers them.
+
+    The view-level ``MAX_TEXT_CHARS`` check only runs after the body is parsed,
+    so this per-request cap rejects oversized payloads first. A JSON-escaped
+    code point costs at most 8 bytes (``\\uXXXX`` plus surrogate pairs), and the
+    slack covers the field name/braces around the text. The operator's global
+    ``MAX_CONTENT_LENGTH`` still wins when it is the stricter of the two.
+    """
+    if request.method == "POST" and request.path in JSON_BODY_PATHS:
+        text_body_limit = (
+            MAX_TEXT_CHARS * JSON_BODY_BYTES_PER_CHAR + JSON_BODY_SLACK_BYTES
+        )
+        global_limit = app.config.get("MAX_CONTENT_LENGTH")
+        if isinstance(global_limit, int) and global_limit > 0:
+            text_body_limit = min(text_body_limit, global_limit)
+        request.max_content_length = text_body_limit
 
 
 @app.route("/v1/models", methods=["GET"])
@@ -1669,6 +1951,7 @@ def api_bad_request(_error):
 @app.errorhandler(500)
 def api_internal_error(_error):
     """Keep API routes JSON-shaped even when an unexpected exception escapes."""
+    LOGGER.exception("未处理的异常")
     if request.path.startswith(("/api/", "/v1/")):
         return jsonify(
             {
@@ -1696,9 +1979,14 @@ class _StartupLogHandler(logging.Handler):
         self._stream_name = stream_name
 
     def emit(self, record):
-        stream = getattr(sys, self._stream_name)
-        stream.write(self.format(record) + "\n")
-        stream.flush()
+        # Windows 控制台默认代码页（GBK）编不出某些字符，emit 抛异常会直接让
+        # 启动段崩掉；logging 的约定是交给 handleError 处理而不是冒泡。
+        try:
+            stream = getattr(sys, self._stream_name)
+            stream.write(self.format(record) + "\n")
+            stream.flush()
+        except Exception:  # noqa: BLE001 - logging 约定：交 handleError，不冒泡
+            self.handleError(record)
 
 
 def _configure_startup_logging():
@@ -1724,15 +2012,48 @@ def _configure_startup_logging():
         LOGGER.setLevel(logging.INFO)
 
 
+def _probe_host(host):
+    """Connectable address for a listen address (wildcards map to loopback)."""
+    host = (host or "").strip().strip("[]")
+    if host in ("", "*", "0.0.0.0"):
+        return "127.0.0.1"
+    if host == "::":
+        return "::1"
+    return host
+
+
+def _browser_url(host, port):
+    """URL a local browser can actually reach for the current listen address."""
+    display = _probe_host(host)
+    if ":" in display:
+        display = f"[{display}]"
+    return f"http://{display}:{port}"
+
+
+def _port_is_open(host, port, timeout=0.5):
+    """True when something already accepts connections on ``host:port``."""
+    try:
+        with socket.create_connection((_probe_host(host), port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
 if __name__ == "__main__":
     _configure_startup_logging()
+
+    # .env 是导入期读的，解码告警先攒着，这里优先打出来（启动横幅最前面）。
+    for env_warning in _ENV_FILE_WARNINGS:
+        LOGGER.warning(env_warning)
 
     # 启动时进行配置检查
     LOGGER.info("--- S2T 配置检查 ---")
     if not S2T_API_KEY:
         LOGGER.warning("警告: 环境变量 S2T_API_KEY 未设置。")
     if not _is_valid_http_url(S2T_API_URL):
-        LOGGER.warning("警告: 环境变量 S2T_API_URL 格式不正确: %s。", S2T_API_URL)
+        LOGGER.warning(
+            "警告: 环境变量 S2T_API_URL 格式不正确: %s。", _url_for_log(S2T_API_URL)
+        )
 
     LOGGER.info("\n--- OPT 配置检查 ---")
     dedicated_models_configured = any((CALIBRATION_MODEL, SUMMARY_MODEL, NOTES_MODEL))
@@ -1741,9 +2062,14 @@ if __name__ == "__main__":
     )
     if opt_configured_for_check:
         if not OPT_API_KEY:
-            LOGGER.warning("警告: 环境变量 OPT_API_KEY 未设置。文本优化功能将无法使用。")
+            LOGGER.warning(
+                "警告: 环境变量 OPT_API_KEY 未设置。文本优化功能将无法使用。"
+            )
         if not _is_valid_http_url(OPT_API_URL):
-            LOGGER.warning("警告: 环境变量 OPT_API_URL (%s) 无效或格式不正确。", OPT_API_URL)
+            LOGGER.warning(
+                "警告: 环境变量 OPT_API_URL (%s) 无效或格式不正确。",
+                _url_for_log(OPT_API_URL),
+            )
         if OPT_API_KEY and not OPT_MODEL and not dedicated_models_configured:
             LOGGER.warning("警告: 已设置 OPT_API_KEY 但未设置任何文本处理模型。")
 
@@ -1754,19 +2080,21 @@ if __name__ == "__main__":
         notes_custom = _text_env("NOTES_MODEL") is not None
 
         if calibration_custom:
-            LOGGER.info("✓ 校准功能使用专用模型: %s", CALIBRATION_MODEL)
+            LOGGER.info("[OK] 校准功能使用专用模型: %s", CALIBRATION_MODEL)
         else:
-            LOGGER.info("✓ 校准功能使用默认模型: %s (来自OPT_MODEL)", CALIBRATION_MODEL)
+            LOGGER.info(
+                "[OK] 校准功能使用默认模型: %s (来自OPT_MODEL)", CALIBRATION_MODEL
+            )
 
         if summary_custom:
-            LOGGER.info("✓ 摘要功能使用专用模型: %s", SUMMARY_MODEL)
+            LOGGER.info("[OK] 摘要功能使用专用模型: %s", SUMMARY_MODEL)
         else:
-            LOGGER.info("✓ 摘要功能使用默认模型: %s (来自OPT_MODEL)", SUMMARY_MODEL)
+            LOGGER.info("[OK] 摘要功能使用默认模型: %s (来自OPT_MODEL)", SUMMARY_MODEL)
 
         if notes_custom:
-            LOGGER.info("✓ 笔记功能使用专用模型: %s", NOTES_MODEL)
+            LOGGER.info("[OK] 笔记功能使用专用模型: %s", NOTES_MODEL)
         else:
-            LOGGER.info("✓ 笔记功能使用默认模型: %s (来自OPT_MODEL)", NOTES_MODEL)
+            LOGGER.info("[OK] 笔记功能使用默认模型: %s (来自OPT_MODEL)", NOTES_MODEL)
     else:
         LOGGER.warning("提示: OPT服务未配置，校准、总结和笔记生成功能将不可用。")
 
@@ -1794,7 +2122,19 @@ if __name__ == "__main__":
             "提示: 当前监听所有网卡，局域网内其他机器可访问页面；"
             "如需公网暴露请置于反向代理之后并配置 API_ACCESS_TOKEN。"
         )
-    local_url = f"http://127.0.0.1:{SERVER_PORT}"
+    local_url = _browser_url(HOST, SERVER_PORT)
+    if _port_is_open(HOST, SERVER_PORT):
+        # 双击第二次启动时 serve() 会抛 SystemExit/traceback；先探测再给一句人话。
+        LOGGER.warning(
+            "警告: 端口 %s 已被占用，服务可能已在运行（%s）。"
+            "如非本程序占用，请修改 PORT 后重试。",
+            SERVER_PORT,
+            local_url,
+        )
+        if os.environ.get("S2T_NO_BROWSER") != "1":
+            LOGGER.info("正在打开已在运行的服务: %s", local_url)
+            webbrowser.open(local_url)
+        sys.exit(0)
     if os.environ.get("S2T_NO_BROWSER") != "1":
         LOGGER.info("正在打开浏览器: %s", local_url)
         browser_timer = threading.Timer(1.5, lambda: webbrowser.open(local_url))

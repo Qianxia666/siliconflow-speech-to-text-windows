@@ -50,7 +50,10 @@ def test_safe_apply_preserves_service_error_message(load_app):
     def fail(_item):
         raise module.ServiceError("明确的错误", 400)
 
-    assert module._safe_apply(fail, None) == {"status": "error", "message": "明确的错误"}
+    assert module._safe_apply(fail, None) == {
+        "status": "error",
+        "message": "明确的错误",
+    }
 
 
 # --- hierarchical reduction ------------------------------------------------

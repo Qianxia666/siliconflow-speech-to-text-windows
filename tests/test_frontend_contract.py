@@ -104,7 +104,7 @@ def _function_body(source: str, name: str) -> str:
         elif source[index] == "}":
             depth -= 1
             if depth == 0:
-                return source[start:index + 1]
+                return source[start : index + 1]
     raise AssertionError(f"static/script.js 中 {name}() 的花括号未闭合")
 
 

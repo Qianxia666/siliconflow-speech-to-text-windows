@@ -65,12 +65,8 @@ def test_rate_limit_isolates_clients_by_trusted_forwarded_hop(load_app):
     module = load_app(RATE_LIMIT_PER_MINUTE=1, TRUST_PROXY="1")
     client = _client(module)
 
-    assert (
-        _post_summarize(client, {"X-Forwarded-For": "10.0.0.1"}).status_code == 400
-    )
-    assert (
-        _post_summarize(client, {"X-Forwarded-For": "10.0.0.1"}).status_code == 429
-    )
+    assert _post_summarize(client, {"X-Forwarded-For": "10.0.0.1"}).status_code == 400
+    assert _post_summarize(client, {"X-Forwarded-For": "10.0.0.1"}).status_code == 429
     # 最后一跳不同 → 独立计数；左侧可伪造跳不参与 key。
     assert (
         _post_summarize(
@@ -92,14 +88,18 @@ def test_rate_limit_isolates_clients_by_remote_addr(load_app):
     assert _post_summarize(second).status_code == 400
 
 
-def test_v1_and_ui_routes_are_not_rate_limited(load_app):
+def test_v1_is_rate_limited_too(load_app):
+    """`/v1/*` 有 token 鉴权，但同样不能无限刷上游额度。"""
     module = load_app(RATE_LIMIT_PER_MINUTE=1)
     client = _client(module)
-    for _ in range(3):
-        assert _post_summarize(client).status_code in {400, 429}
-    assert _post_summarize(client).status_code == 429
 
     assert client.get("/v1/models", headers=AUTH_HEADERS).status_code == 200
+    blocked = client.get("/v1/models", headers=AUTH_HEADERS)
+
+    assert blocked.status_code == 429
+    assert blocked.headers["Retry-After"].isdigit()
+    assert blocked.get_json()["error"]["type"] == "rate_limit_error"
+    # UI 路由不参与限流。
     assert client.get("/healthz").status_code == 200
 
 
@@ -190,9 +190,7 @@ def test_null_origin_is_treated_as_cross_site(load_app):
 def test_configured_listen_host_is_trusted(load_app):
     module = load_app(HOST="192.168.1.10")
 
-    response = _post_summarize(
-        _client(module), {"Origin": "http://192.168.1.10:5000"}
-    )
+    response = _post_summarize(_client(module), {"Origin": "http://192.168.1.10:5000"})
 
     assert response.status_code == 400
 
@@ -229,6 +227,36 @@ def test_allowed_origin_hosts_env_is_honoured(load_app, monkeypatch):
     )
 
     assert response.status_code == 400
+
+
+@pytest.mark.parametrize(
+    "origin",
+    ["http://127.0.0.1:5001", "http://localhost:8080", "http://127.0.0.1:3000"],
+)
+def test_same_host_different_port_is_cross_site(load_app, origin):
+    """同主机不同端口是不同 origin：别的本地页面不得借用本服务的上游额度。"""
+    module = load_app()
+
+    response = _post_summarize(_client(module), {"Origin": origin})
+
+    assert response.status_code == 403
+
+
+def test_allowed_origin_hosts_accepts_port_entries(load_app, monkeypatch):
+    monkeypatch.setenv("ALLOWED_ORIGIN_HOSTS", "stt.example.com:8443")
+    module = load_app(HOST="0.0.0.0")
+
+    allowed = _post_summarize(
+        _client(module),
+        {"Origin": "https://stt.example.com:8443", "Host": "stt.example.com:8443"},
+    )
+    other_port = _post_summarize(
+        _client(module),
+        {"Origin": "https://stt.example.com:9443", "Host": "stt.example.com:9443"},
+    )
+
+    assert allowed.status_code == 400
+    assert other_port.status_code == 403
 
 
 def test_default_host_binds_loopback_only(load_app):

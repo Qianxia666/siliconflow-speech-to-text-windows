@@ -5,6 +5,7 @@ while the routes still unpacked three, turning every success path into a 500.
 """
 
 import io
+import json
 
 import pytest
 import requests
@@ -74,9 +75,7 @@ def test_unsupported_response_format_returns_400(load_app, fake_upstream):
     module = load_app()
     fake_upstream(module)
 
-    response = _post_v1(
-        module, module.app.test_client(), response_format="srt"
-    )
+    response = _post_v1(module, module.app.test_client(), response_format="srt")
 
     assert response.status_code == 400
     assert "srt" in response.get_json()["error"]["message"]
@@ -127,9 +126,7 @@ def test_happy_path_response_format_text(load_app, fake_upstream):
     module = load_app()
     fake_upstream(module)
 
-    response = _post_v1(
-        module, module.app.test_client(), response_format="text"
-    )
+    response = _post_v1(module, module.app.test_client(), response_format="text")
 
     assert response.status_code == 200
     assert response.mimetype == "text/plain"
@@ -156,9 +153,7 @@ def test_summarize_model_returns_summary(load_app, fake_upstream):
 
     fake_upstream(module, chat=chat)
 
-    response = _post_v1(
-        module, module.app.test_client(), model=module.MODEL_SUMMARIZE
-    )
+    response = _post_v1(module, module.app.test_client(), model=module.MODEL_SUMMARIZE)
 
     assert response.status_code == 200
     assert response.get_json()["text"] == "摘要结果"
@@ -172,9 +167,7 @@ def test_summarization_failure_degrades_with_warning(load_app, fake_upstream):
 
     fake_upstream(module, chat=chat)
 
-    response = _post_v1(
-        module, module.app.test_client(), model=module.MODEL_SUMMARIZE
-    )
+    response = _post_v1(module, module.app.test_client(), model=module.MODEL_SUMMARIZE)
 
     assert response.status_code == 200
     body = response.get_json()
@@ -271,6 +264,67 @@ def test_retryable_status_is_retried_then_succeeds(load_app, fake_upstream):
     assert attempts["count"] == 2
 
 
+def test_retry_after_header_controls_backoff(load_app, fake_upstream, monkeypatch):
+    module = load_app(RETRY_ATTEMPTS=2, RETRY_BACKOFF_SECONDS=1)
+    delays = []
+    monkeypatch.setattr(module.time, "sleep", delays.append)
+    attempts = {"count": 0}
+
+    def transcribe(_url, _kwargs):
+        attempts["count"] += 1
+        if attempts["count"] == 1:
+            return FakeResponse(
+                503, {"error": {"message": "busy"}}, headers={"Retry-After": "7"}
+            )
+        return FakeResponse(200, {"text": RAW_TRANSCRIPTION})
+
+    fake_upstream(module, transcribe=transcribe)
+
+    assert _post_v1(module, module.app.test_client()).status_code == 200
+    assert delays == [7]
+
+
+@pytest.mark.parametrize(
+    "raw,expected", [("7", 7), ("999", 60), ("-5", None), ("soon", None), (None, None)]
+)
+def test_retry_after_parsing_is_bounded(load_app, raw, expected):
+    module = load_app()
+    headers = {} if raw is None else {"Retry-After": raw}
+
+    assert module._retry_after_seconds(FakeResponse(429, headers=headers)) == expected
+
+
+def test_backoff_is_exponential_and_capped(load_app):
+    module = load_app(RETRY_BACKOFF_SECONDS=2)
+
+    assert 2 <= module._retry_delay(0) <= 3
+    assert 8 <= module._retry_delay(2) <= 9
+    assert module._retry_delay(10) <= module.MAX_RETRY_AFTER_SECONDS
+
+
+def test_oversized_upstream_body_is_rejected(load_app, fake_upstream, monkeypatch):
+    module = load_app(RETRY_ATTEMPTS=1)
+    monkeypatch.setattr(module, "MAX_UPSTREAM_RESPONSE_BYTES", 16)
+    fake_upstream(module, transcribe=FakeResponse(200, {"text": "x" * 100}))
+
+    response = _post_v1(module, module.app.test_client())
+
+    assert response.status_code == 502
+    assert "上游响应过大" in response.get_json()["error"]["message"]
+
+
+def test_oversized_chat_body_degrades_to_raw_text(load_app, fake_upstream, monkeypatch):
+    module = load_app(RETRY_ATTEMPTS=1)
+    monkeypatch.setattr(module, "MAX_UPSTREAM_RESPONSE_BYTES", 16)
+    fake_upstream(module, chat=FakeResponse(200, chat_payload("y" * 100)))
+
+    text, message, is_calibrated, _skipped = module._perform_text_optimization("短文本")
+
+    assert is_calibrated is False
+    assert text == "短文本"
+    assert "上游响应过大" in message
+
+
 def test_invalid_json_from_upstream_maps_to_502(load_app, fake_upstream):
     module = load_app(RETRY_ATTEMPTS=1)
     fake_upstream(module, transcribe=FakeResponse(200, payload=None, text="<html>"))
@@ -362,11 +416,15 @@ def test_ui_transcribe_reports_skipped_calibration(load_app, fake_upstream):
     module = load_app(OPT_API_KEY=None, OPT_MODEL=None)
     fake_upstream(module)
 
-    body = module.app.test_client().post(
-        "/api/transcribe",
-        data={"audio_file": (io.BytesIO(b"RIFF-fake"), "sample.wav")},
-        content_type="multipart/form-data",
-    ).get_json()
+    body = (
+        module.app.test_client()
+        .post(
+            "/api/transcribe",
+            data={"audio_file": (io.BytesIO(b"RIFF-fake"), "sample.wav")},
+            content_type="multipart/form-data",
+        )
+        .get_json()
+    )
 
     assert body["is_calibrated"] is False
     assert body["calibration_message"].startswith("转录完成（")
@@ -381,3 +439,35 @@ def test_api_endpoints_reject_non_json_body(load_app, endpoint):
     )
 
     assert response.status_code == 400
+
+
+@pytest.mark.parametrize(
+    "endpoint,field",
+    [
+        ("/api/recalibrate", "raw_transcription"),
+        ("/api/summarize", "text_to_summarize"),
+        ("/api/generatenote", "text_to_process"),
+    ],
+)
+def test_oversized_json_body_is_rejected_before_parsing(load_app, endpoint, field):
+    """文本接口在读入正文前就按 MAX_TEXT_CHARS 估算上限拒绝超大 JSON。"""
+    module = load_app(MAX_TEXT_CHARS=1000)
+    body = json.dumps({field: "x", "padding": "x" * 80000})
+
+    response = module.app.test_client().post(
+        endpoint, data=body, content_type="application/json"
+    )
+
+    assert response.status_code == 413
+
+
+def test_json_body_within_limit_is_still_parsed(load_app, fake_upstream):
+    module = load_app(MAX_TEXT_CHARS=1000)
+    fake_upstream(module)
+    body = json.dumps({"text_to_summarize": "x" * 1000})
+
+    response = module.app.test_client().post(
+        "/api/summarize", data=body, content_type="application/json"
+    )
+
+    assert response.status_code == 200

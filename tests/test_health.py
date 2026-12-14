@@ -1,5 +1,7 @@
 """``/healthz`` must stay a cheap liveness probe with no secrets in it."""
 
+import logging
+
 import pytest
 
 
@@ -62,3 +64,18 @@ def test_security_headers_are_applied(load_app):
     assert response.headers["X-Content-Type-Options"] == "nosniff"
     assert response.headers["X-Frame-Options"] == "DENY"
     assert "default-src 'self'" in response.headers["Content-Security-Policy"]
+
+
+def test_internal_error_handler_logs_the_traceback(load_app, caplog):
+    """500 的响应体保持脱敏，但服务端日志必须留下 traceback 才能排障。"""
+    module = load_app()
+
+    with (
+        caplog.at_level(logging.ERROR, logger="s2t"),
+        module.app.test_request_context("/api/summarize"),
+    ):
+        response = module.api_internal_error(RuntimeError("boom"))
+
+    assert response[1] == 500
+    assert response[0].get_json()["error"]["type"] == "server_error"
+    assert "未处理的异常" in caplog.text

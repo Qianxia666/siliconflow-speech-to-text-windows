@@ -95,9 +95,27 @@ def test_unknown_api_paths_return_json_404(load_app, path):
 
 def test_wrong_method_returns_json_405(load_app):
     module = load_app()
-    response = _client(module).get(
-        "/v1/audio/transcriptions", headers=AUTH_HEADERS
-    )
+    response = _client(module).get("/v1/audio/transcriptions", headers=AUTH_HEADERS)
 
     assert response.status_code == 405
     assert response.get_json()["error"]["type"] == "invalid_request_error"
+
+
+def test_repeated_auth_failures_are_throttled(load_app):
+    """连续猜 token 会触发独立的失败计数（10 次/分钟 → 429），与请求限流分开。"""
+    module = load_app()
+    client = _client(module)
+    wrong = {"Authorization": "Bearer wrong-token"}
+    limit = module.AUTH_FAILURE_LIMIT_PER_MINUTE
+
+    statuses = [
+        client.get("/v1/models", headers=wrong).status_code for _ in range(limit)
+    ]
+    blocked = client.get("/v1/models", headers=wrong)
+
+    assert statuses == [401] * limit
+    assert blocked.status_code == 429
+    assert blocked.headers["Retry-After"].isdigit()
+    assert blocked.get_json()["error"]["type"] == "rate_limit_error"
+    # 认证失败计数不影响携带正确 token 的调用。
+    assert client.get("/v1/models", headers=AUTH_HEADERS).status_code == 200

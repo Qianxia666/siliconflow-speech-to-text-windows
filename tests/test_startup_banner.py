@@ -29,6 +29,7 @@
 """
 
 import runpy
+import socket
 import threading
 import webbrowser
 
@@ -62,6 +63,7 @@ class _Probes:
         self.timers = []
         self.serve_calls = []
         self.browser_calls = []
+        self.exit_code = None
 
 
 @pytest.fixture
@@ -69,7 +71,8 @@ def startup(monkeypatch, capsys):
     """按给定环境变量执行一次 ``__main__`` 启动段，返回探针与双通道输出。
 
     返回的 ``captured`` 带 ``out`` / ``err`` 两个属性：告警类消息在 ``err``，
-    纯启动信息在 ``out``。
+    纯启动信息在 ``out``。端口占用分支会 ``sys.exit(0)``，退出码记录在
+    ``probes.exit_code`` 上而不是让用例直接崩掉。
     """
 
     def _run(**overrides):
@@ -96,7 +99,10 @@ def startup(monkeypatch, capsys):
         monkeypatch.setattr(waitress, "serve", _fake_serve)
 
         # 真实执行 `if __name__ == "__main__":` 块；serve 已被替换，不会阻塞。
-        runpy.run_module("app", run_name="__main__")
+        try:
+            runpy.run_module("app", run_name="__main__")
+        except SystemExit as exc:
+            probes.exit_code = exc.code
 
         return probes, capsys.readouterr()
 
@@ -108,10 +114,16 @@ def test_startup_serves_on_configured_host_and_port(startup):
 
     assert len(probes.serve_calls) == 1, "启动段必须调用且只调用一次 serve()"
     call = probes.serve_calls[0]
-    assert call["host"] == "127.0.0.1", "serve() 的 host 必须来自 HOST 配置，实际 " + str(call.get("host"))
-    assert call["port"] == 5099, "serve() 的 port 必须来自 PORT 配置，实际 " + str(call.get("port"))
+    assert call["host"] == "127.0.0.1", (
+        "serve() 的 host 必须来自 HOST 配置，实际 " + str(call.get("host"))
+    )
+    assert call["port"] == 5099, "serve() 的 port 必须来自 PORT 配置，实际 " + str(
+        call.get("port")
+    )
     assert "服务器正在启动，监听 http://127.0.0.1:5099" in captured.out, captured.out
-    assert "服务器正在启动" not in captured.err, "启动信息属于纯信息，不得写 stderr：" + captured.err
+    assert "服务器正在启动" not in captured.err, (
+        "启动信息属于纯信息，不得写 stderr：" + captured.err
+    )
 
 
 def test_browser_timer_is_daemon_so_process_can_exit(startup):
@@ -119,8 +131,12 @@ def test_browser_timer_is_daemon_so_process_can_exit(startup):
 
     assert len(probes.timers) == 1, "默认应创建一个打开浏览器的定时器"
     timer = probes.timers[0]
-    assert timer.interval == STARTUP_TIMER_SECONDS, "定时器间隔应为 " + str(STARTUP_TIMER_SECONDS)
-    assert timer.daemon is True, "定时器必须是守护线程，否则关掉控制台后进程退出会被拖延"
+    assert timer.interval == STARTUP_TIMER_SECONDS, "定时器间隔应为 " + str(
+        STARTUP_TIMER_SECONDS
+    )
+    assert timer.daemon is True, (
+        "定时器必须是守护线程，否则关掉控制台后进程退出会被拖延"
+    )
     assert timer.started is True, "定时器必须被 start()"
     assert "正在打开浏览器" in captured.out, captured.out
     assert probes.browser_calls == [], "定时器未到点，不得提前打开浏览器"
@@ -152,22 +168,102 @@ def test_default_host_binds_loopback_only(startup):
 def test_explicit_wildcard_host_warns_about_lan_and_reports_rate_limit(startup):
     probes, captured = startup(HOST="0.0.0.0", RATE_LIMIT_PER_MINUTE="30")
 
-    assert probes.serve_calls[0]["host"] == "0.0.0.0", "显式 HOST=0.0.0.0 必须原样透传给 serve()"
+    assert probes.serve_calls[0]["host"] == "0.0.0.0", (
+        "显式 HOST=0.0.0.0 必须原样透传给 serve()"
+    )
     assert "监听 http://0.0.0.0:" in captured.out, captured.out
     assert "无鉴权" in captured.err, "启动横幅必须点明 /api/ 无鉴权（走 stderr）"
     assert "无鉴权" not in captured.out, "告警不得混进 stdout：" + captured.out
-    assert "30 次/分钟" in captured.err, "横幅必须显示生效的限流阈值，实际：" + captured.err
-    assert "局域网内其他机器可访问页面" in captured.err, "通配监听必须给出局域网暴露提示"
+    assert "30 次/分钟" in captured.err, (
+        "横幅必须显示生效的限流阈值，实际：" + captured.err
+    )
+    assert "局域网内其他机器可访问页面" in captured.err, (
+        "通配监听必须给出局域网暴露提示"
+    )
 
 
 def test_non_wildcard_host_has_no_lan_hint_and_ipv6_is_bracketed(startup):
     probes, captured = startup(HOST="::1", RATE_LIMIT_PER_MINUTE="0")
 
     assert probes.serve_calls[0]["host"] == "::1"
-    assert "http://[::1]:" in captured.out, "IPv6 监听地址必须加方括号，实际：" + captured.out
+    assert "http://[::1]:" in captured.out, (
+        "IPv6 监听地址必须加方括号，实际：" + captured.out
+    )
     assert "http://::1:" not in captured.out, "不得打印不可点击的 IPv6 裸地址"
-    assert "局域网内其他机器可访问页面" not in captured.err, "非通配监听不得误报局域网暴露"
+    assert "局域网内其他机器可访问页面" not in captured.err, (
+        "非通配监听不得误报局域网暴露"
+    )
     assert "已关闭" in captured.err, "RATE_LIMIT_PER_MINUTE=0 时横幅应显示限流已关闭"
     assert "警告:" not in captured.out and "提示:" not in captured.out, (
         "stdout 不得出现任何告警/提示行：" + captured.out
     )
+
+
+# --- Windows 控制台（GBK）与浏览器 URL ------------------------------------
+
+
+def test_startup_banner_is_gbk_encodable(startup):
+    """`✓` 在 GBK 控制台编不出来，会让启动段直接 UnicodeEncodeError。"""
+    probes, captured = startup()
+
+    assert probes.serve_calls, "启动段应正常走到 serve()"
+    assert "✓" not in captured.out
+    assert "[OK]" in captured.out
+
+    for stream in (captured.out, captured.err):
+        stream.encode("gbk")  # 编不出来会抛 UnicodeEncodeError
+
+
+def test_browser_url_follows_listen_host(load_app):
+    module = load_app()
+
+    assert module._browser_url("127.0.0.1", 5000) == "http://127.0.0.1:5000"
+    assert module._browser_url("0.0.0.0", 5000) == "http://127.0.0.1:5000"
+    assert module._browser_url("*", 5000) == "http://127.0.0.1:5000"
+    assert module._browser_url("::", 5000) == "http://[::1]:5000"
+    assert module._browser_url("::1", 5000) == "http://[::1]:5000"
+    assert module._browser_url("192.168.1.10", 5000) == "http://192.168.1.10:5000"
+
+
+def test_browser_opens_the_url_of_the_bound_address(startup):
+    probes, captured = startup(HOST="127.0.0.2", PORT="5097")
+
+    assert len(probes.timers) == 1
+    probes.timers[0].function()
+
+    assert probes.browser_calls == ["http://127.0.0.2:5097"]
+    assert "正在打开浏览器: http://127.0.0.2:5097" in captured.out
+
+
+def test_port_is_open_detects_a_listener(load_app):
+    module = load_app()
+
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        port = listener.getsockname()[1]
+        assert module._port_is_open("127.0.0.1", port) is True
+
+    assert module._port_is_open("127.0.0.1", port) is False
+
+
+class _FakeSocket:
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        return False
+
+
+def test_occupied_port_reports_and_exits_instead_of_traceback(startup, monkeypatch):
+    monkeypatch.setattr(
+        socket, "create_connection", lambda *_args, **_kwargs: _FakeSocket()
+    )
+
+    probes, captured = startup(PORT="5098")
+
+    assert probes.exit_code == 0
+    assert probes.serve_calls == [], "端口已占用时不得再调用 serve()"
+    assert "端口 5098 已被占用" in captured.err
+    assert "已在运行" in captured.err
+    assert probes.browser_calls == ["http://127.0.0.1:5098"]

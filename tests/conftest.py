@@ -72,20 +72,29 @@ NOTES_TEXT = "笔记文本"
 class FakeResponse:
     """Minimal stand-in for ``requests.Response``."""
 
-    def __init__(self, status_code=200, payload=None, text=None):
+    def __init__(self, status_code=200, payload=None, text=None, headers=None):
         self.status_code = status_code
         self._payload = payload
+        self.headers = dict(headers or {})
         if text is not None:
             self.text = text
         elif payload is None:
             self.text = ""
         else:
             self.text = json.dumps(payload, ensure_ascii=False)
+        self._body = self.text.encode("utf-8")
 
     def json(self):
         if self._payload is None:
             raise ValueError("response body is not valid JSON")
         return self._payload
+
+    def iter_content(self, chunk_size=8192):
+        for start in range(0, len(self._body), chunk_size):
+            yield self._body[start : start + chunk_size]
+
+    def close(self):
+        pass
 
 
 def chat_payload(content):
