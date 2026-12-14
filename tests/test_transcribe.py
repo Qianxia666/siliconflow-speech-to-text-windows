@@ -270,7 +270,8 @@ def test_upstream_413_is_passed_through_as_413(load_app, fake_upstream):
     response = _post_v1(module, module.app.test_client())
 
     assert response.status_code == 413
-    assert response.get_json()["error"]["code"] == "file_too_large"
+    # 上游 413 与本地文件大小无关，不能标成 file_too_large
+    assert response.get_json()["error"]["code"] == "upstream_rejected"
 
 
 def test_upstream_timeout_maps_to_504(load_app, fake_upstream):

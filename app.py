@@ -227,6 +227,11 @@ MAX_UPLOAD_BYTES = MAX_UPLOAD_MB * 1024 * 1024
 OPENAI_FILE_TOO_LARGE_MESSAGE = f"Uploaded file exceeds the {MAX_UPLOAD_MB} MB limit."
 MAX_TEXT_CHARS = _positive_int_env("MAX_TEXT_CHARS", 250000, 1000, 5000000)
 MULTIPART_OVERHEAD_BYTES = 1024 * 1024
+# 一次请求允许的最大正文字节数（Flask 用它生成 JSON 413）
+MAX_REQUEST_BODY_BYTES = MAX_UPLOAD_BYTES + MULTIPART_OVERHEAD_BYTES
+# waitress 的上限只作兜底，故取其 2 倍：两者相等时 waitress 会抢先返回自己的
+# text/plain 413，丢掉 Flask 的 JSON 错误体与 after_request 附加的安全响应头。
+WAITRESS_MAX_REQUEST_BODY_BYTES = MAX_REQUEST_BODY_BYTES * 2
 # JSON 请求体上限按字符数估算：JSON 转义后一个 BMP 字符最多 6 字节，而
 # 代理对（emoji 等非 BMP 字符，Python 里算 1 个字符）会展开成两段 \\uXXXX，
 # 每个字符最多 12 字节。取 12 并留固定余量，才能保证「字符数等于上限」的
@@ -1883,7 +1888,13 @@ def openai_audio_transcriptions():
     except ServiceError as exc:
         if exc.status_code in {400, 413}:
             error_type = "invalid_request_error"
-            error_code = "file_too_large" if exc.status_code == 413 else "invalid_file"
+            if exc.file_too_large:
+                error_code = "file_too_large"
+            elif exc.status_code == 413:
+                # 上游 413 可能来自时长/额度限制，与本地文件大小无关
+                error_code = "upstream_rejected"
+            else:
+                error_code = "invalid_file"
         else:
             error_type = "upstream_error"
             error_code = "s2t_failed"
@@ -2367,7 +2378,12 @@ if __name__ == "__main__":
         browser_timer.daemon = True
         browser_timer.start()
     try:
-        serve(app, host=HOST, port=SERVER_PORT)
+        serve(
+            app,
+            host=HOST,
+            port=SERVER_PORT,
+            max_request_body_size=WAITRESS_MAX_REQUEST_BODY_BYTES,
+        )
     except OSError as exc:
         # probe → serve 之间存在 TOCTOU：探测时空闲的端口可能在 serve() 绑定前被
         # 别的进程抢走，这里兜底成一句人话而不是扔 traceback。
