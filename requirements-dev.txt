@@ -18,4 +18,4 @@ pip-audit>=2.7,<3
 # 构建/打包工具链也算供应链：setuptools < 84.1 存在 7 条已知漏洞
 # （PYSEC-2025-49 / PYSEC-2026-1918 / PYSEC-2026-3447 / GHSA-xmj3-9gf7-h52w），
 # 显式钉住下界，避免在 Windows 打包机上装回旧版本。
-setuptools>=84.1,<85
+setuptools>=84.2.1,<85
