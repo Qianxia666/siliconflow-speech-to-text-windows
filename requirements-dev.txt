@@ -14,7 +14,7 @@
 -r requirements.txt
 pytest>=9.2.0,<10
 ruff>=0.17.6,<1
-pip-audit>=2.7,<3
+pip-audit>=2.10.1,<3
 # 构建/打包工具链也算供应链：setuptools < 84.1 存在 7 条已知漏洞
 # （PYSEC-2025-49 / PYSEC-2026-1918 / PYSEC-2026-3447 / GHSA-xmj3-9gf7-h52w），
 # 显式钉住下界，避免在 Windows 打包机上装回旧版本。
